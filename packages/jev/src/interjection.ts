@@ -253,7 +253,10 @@ export function apply(ctx: Context, config: Config): void {
     mode(state, ctx.jev.isFeatureEnabled(FEATURE), status === 'running')
     if (status === 'running') state.abortedActivity = false
     if (status === 'idle') {
-      if (state.abortedActivity || state.signal?.aborted) for (const entry of state.entries.values()) remove(state, entry, 'cancelled', '宿主停止已取消分流 / Host stop cancelled routing')
+      const wasStopped = state.abortedActivity || state.signal?.aborted
+      // A stopped activity's step signal must not cancel classifications in the next activity.
+      state.signal = undefined
+      if (wasStopped) for (const entry of state.entries.values()) remove(state, entry, 'cancelled', '宿主停止已取消分流 / Host stop cancelled routing')
       if (state.retryAfterEdit && !stopping) {
         state.retryAfterEdit = false
         const item = agent.inbox.nextStep[0] ?? agent.inbox.nextTurn[0]
