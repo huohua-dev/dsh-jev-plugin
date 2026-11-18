@@ -79,6 +79,10 @@ The independent **Stage navigation** switch is off by default. It controls the t
 
 Each classification covers one complete DSH model step: its recorded reasoning, text, all tool calls, and paired results. Jev selects one of six stages, `mixed`, or `unknown`; adjacent equal labels merge only within the same turn. The page keeps a multi-turn directory beside the original steps and exposes the actual classification input and answer. Labels and confidence do not establish tool success or classification accuracy. See the [package reference](packages/jev/README.md#stage-navigation) for input, storage, and failure behavior.
 
+Before stage analysis is sent or logged, JSON tool arguments are decoded for credential redaction and serialized again. Incomplete or invalid argument JSON is replaced with an explicit redaction marker. Original Session records remain unchanged; the revised redaction rules mark earlier classifications stale without deleting their saved records.
+
+When stage analysis finishes or is cancelled, the Host releases the batch's working copy of the history and inputs. The latest batch status and saved results remain available.
+
 ## Install through the Web UI (recommended)
 
 Compatibility validation exercises DSH **0.1.7-rc.1, 0.1.7-rc.2, 0.2.0-rc.1, 0.2.0-rc.2, 0.2.1-alpha.2, 0.2.1-alpha.3, 0.2.1-rc.1 and 0.2.1-rc.2**. The package declares the range `>=0.1.7-rc.1 <=0.2.0-rc.2 || ^0.2.1-alpha.2`, so later 0.2.x releases are accepted by the installer without a plugin update, while 0.3.0 and later stay outside the declaration until validated; unlisted 0.2.x releases are accepted but not individually exercised. 0.2.1-alpha.1 remains outside the declaration. DSH 0.2.2-rc.1 was exercised separately and is not in the list above: it installs and runs, MCP tool selection is inactive there, and the Host's plugin-detail view requests two README images that the package does not ship ([report](docs/testing/2026-11-06-harness-0.2.2-rc.1/README.md)). Install directly from the GitHub repository URL. No source checkout, manual packaging, or npm login is required.
