@@ -179,6 +179,8 @@ Open the authenticated Web address printed by DSH. Configure your main model thr
 | Luna / OpenRouter | `https://openrouter.ai/api/alpha/decisions` | `openai/gpt-6-luna-decisions` | `JEV_LUNA_OPENROUTER_API_KEY` |
 | Luna / OpenAI | `https://api.openai.com/v1/decisions` | `gpt-6-luna` | `JEV_LUNA_OPENAI_API_KEY` |
 
+If a Jev or Luna response body exceeds 2 MB after decompression, the plugin stops reading and records the failure and HTTP status without retaining a partial body.
+
 The two Luna model IDs name the specified Luna Decisions capability in different APIs. The selected API determines the protocol, including OpenAI's `predicate` representation of Noul; editing the hostname does not change the protocol. Legal custom endpoints use that selected protocol. Switching back restores each saved connection, and old profiles default to Jev without replacing their values.
 
 Credential status shows existence and write access, never the saved key. “Configured” does not mean connectivity succeeded. Save an edited connection before changing its key or testing it; a changed connection cannot accept a stale key write or display an old diagnostic as its result. A successful key replacement clears the input. Reading, editing, or saving settings sends no model request.
