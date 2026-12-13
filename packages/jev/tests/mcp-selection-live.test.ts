@@ -4,6 +4,10 @@
  * fixed set of synthetic definitions and no MCP server is started. The key is read only from the environment and
  * is never printed or written.
  *
+ * The measurement needs a Host whose tool service still lists declarations (`ctx.tools.schemas`). DSH 0.2.3-alpha.2
+ * removed it with root tool registries (tool-registry-roots), so the feature is inactive and this file skips on DSH 0.3;
+ * mcp-selection.test.ts and mcp-selection-loop.test.ts assert that inactive behavior offline.
+ *
  *   JEV_LIVE=1 JEV_API_KEY=… node node_modules/vitest/vitest.mjs run packages/jev/tests/mcp-selection-live.test.ts
  */
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -17,13 +21,15 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import JevService from '../src/index.ts'
 import * as mcpSelection from '../src/mcp-selection.ts'
 
 const live = process.env.JEV_LIVE === '1' && Boolean(process.env.JEV_API_KEY)
+/** Whether the installed Host can activate the feature at all (see the file comment). */
+const listsDeclarations = typeof (ToolRuntime.prototype as unknown as { schemas?: unknown }).schemas === 'function'
 const BASE_URL = process.env.JEV_BASE_URL ?? 'https://api.typesafe.ai/v1/systemone'
 const MODEL = process.env.JEV_MODEL ?? 'jev-1.13.0'
 
@@ -120,7 +126,7 @@ async function fixture(options: { toolLimit: number; minProbability: number; wai
   return { ctx, harness }
 }
 
-describe.skipIf(!live)('native MCP selection against the real Jev endpoint (opt-in)', () => {
+describe.skipIf(!live || !listsDeclarations)('native MCP selection against the real Jev endpoint (opt-in)', () => {
   it('measures latency, score separation and selection quality on a mixed multi-server catalog', async () => {
     const { ctx, harness } = await fixture({ toolLimit: 12, minProbability: 0.5, waitMs: 60_000 })
     const rows: string[] = []

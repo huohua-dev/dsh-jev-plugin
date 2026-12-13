@@ -1,7 +1,7 @@
 /** Non-blocking, current-instruction guidance on the original tool pipeline. */
 import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { type Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope'
@@ -192,15 +192,19 @@ async function evidence(ctx: Context, exec: ToolExecution, config: Config, pendi
     ...[...loader.entries()].filter(entry => entry.options.name === '@deepseek-ai/dsh-agent-instructions')
       .flatMap(entry => entry.fiber === undefined ? [] : [entry.fiber]),
   ])
+  // Cordis 4.2 (DSH 0.3): `registry.plugin()` returns a thenable wrapper created over the Fiber, and the
+  // Loader keeps that wrapper as `entry.fiber` (it reaches the plugin's own fiber as `entry.fiber.ctx.fiber`).
+  // The registry lists the Fiber itself, so one loader can appear as two objects; count fibers by uid.
   const fibers = [...candidates].filter(fiber => {
-    if (fiber.state !== 2 /* Cordis published const enum: ACTIVE. */ || fiber.ctx.root !== agent.ctx.root) return false
+    if (fiber.state !== 2 /* Cordis published const enum: ACTIVE. */ || fiber.ctx[Context.root] !== agent.ctx[Context.root]) return false
     const scope = scopeOf(fiber.ctx)
     return scope === undefined || scopeChain.includes(scope)
-  })
+  }).filter((fiber, index, active) => active.findIndex(other => other.uid === fiber.uid) === index)
   if (fibers.length > 1) throw new JevError('INSTRUCTIONS_UNAVAILABLE', 'Multiple instruction loaders apply to this Agent scope')
   const fiber = fibers[0]
   if (fiber !== undefined) {
-    const actual = InstructionConfig(fiber.config)
+    // Cordis 4.2 (DSH 0.3) keeps raw input in `config`; the activated value is `effectiveConfig`.
+    const actual = InstructionConfig(fiber.effectiveConfig ?? fiber.config)
     const fs = ctx.get('fs')
     if (fs === undefined) throw new JevError('INSTRUCTIONS_UNAVAILABLE', 'Instruction filesystem provider is unavailable')
     const files = new Map<string, string>()
@@ -281,7 +285,8 @@ export function apply(ctx: Context, config: Config): void {
   const executionSignals = new Map<ToolExecution['token'], AbortSignal>()
   ctx.on('tools/result', exec => { executionSignals.delete(exec.token) })
   ctx.on('tools/pre-execute', (incoming, next) => {
-    const inherited = incoming.parent === undefined ? undefined : executionSignals.get(incoming.parent)
+    // DSH 0.2.3+: a program call's parent names the enclosing execution by `parent.token`.
+    const inherited = incoming.parent === undefined ? undefined : executionSignals.get(incoming.parent.token)
     const signal = incoming.agent === undefined ? incoming.signal : stateOf(incoming.agent).signal ?? inherited ?? incoming.signal
     executionSignals.set(incoming.token, signal)
     const exec = { ...incoming, signal }

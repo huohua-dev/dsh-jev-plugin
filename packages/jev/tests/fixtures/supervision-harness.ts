@@ -7,12 +7,14 @@ import { Context } from '@deepseek-ai/cordis'
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LlmRuntime, { LlmAdapter, createUserMessage, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import Subagents from '@deepseek-ai/dsh-subagent'
 import GoalService from '@deepseek-ai/dsh-goal'
 import * as goalDriver from '@deepseek-ai/dsh-goal-round-driver'
 import * as goalTools from '@deepseek-ai/dsh-tool-goal'
@@ -24,6 +26,7 @@ import { JevLedger } from '../../src/ledger.ts'
 import JevService from '../../src/index.ts'
 import * as todoTool from '@deepseek-ai/dsh-tool-todo'
 import * as supervision from '../../src/supervision.ts'
+import { mountSessionProjections, mountTools } from './host-services.ts'
 
 type Entry = StreamChunk[] | ((request: GenerateOptions) => Promise<StreamChunk[]> | StreamChunk[])
 class Model extends LlmAdapter {
@@ -82,10 +85,14 @@ export async function harness(script: Entry[], replies: Reply[], features: Recor
   await ctx.plugin(Storage)
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
+  await mountSessionProjections(ctx)
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await mountTools(ctx)
   await ctx.plugin(AgentRegistry)
+  // The registry no longer lists runtime roots (removed after 0.2.2-rc.1); the subagent service's rootOf() answers which
+  // live Agent leads a tree (agent-roots.ts fails closed without it, as a production profile always mounts it).
+  provideWorkingDirectoryFixture(ctx, root)
+  await ctx.plugin(Subagents, {})
   await ctx.plugin(UserQuestionService)
   await ctx.plugin(GoalService)
   await ctx.plugin(goalDriver)
@@ -104,14 +111,15 @@ export async function harness(script: Entry[], replies: Reply[], features: Recor
   const supervising = await ctx.plugin(supervision, { maxSupplementRounds: 1, ...settings })
   await ctx.plugin(todoTool, { allowParallelInProgress: true })
   await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions') })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   const model = new Model(script)
   ctx.llm.registerAdapter(['fixture'], model)
   ctx.tools.register(defineTool({ name: 'probe', description: 'Record a deterministic investigation', parameters: {},
     output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] }, execute: async () => 'No source change; investigation result' }))
   const agent = resume === undefined
     ? await ctx.agentLoop.create(SessionId('supervision-fixture'), { provider: 'fixture', model: 'fixture' })
-    : (await ctx.agentLoop.resume(ctx, { resumeSessionId: resume.id, agentOptions: { provider: 'fixture', model: 'fixture' } })).agent
+    // v0.2.3-alpha.4/agent-creation-registry: AgentLoop.resume() is private; resume through ctx.agents.
+    : (await ctx.agents.resume({ resumeSessionId: resume.id, agentOptions: { provider: 'fixture', model: 'fixture' } })).agent
   model.beforeReply = () => {
     const events = agent.session.snapshotEvents()
     const start = events.findLastIndex(event => event.type === 'turn/start')
@@ -125,6 +133,6 @@ export async function harness(script: Entry[], replies: Reply[], features: Recor
   const requestSeen = (count: number) => requests.length >= count ? Promise.resolve() : new Promise<void>(resolve => {
     const listener = () => { if (requests.length >= count) { requestListeners.delete(listener); resolve() } }; requestListeners.add(listener)
   })
-  return { requestSeen, ctx, agent, model, requests, send, records, errors, dispose, features: common.config.features, counts: supervising.config, root }
+  return { requestSeen, ctx, agent, model, requests, send, records, errors, dispose, features: common.effectiveConfig.features, counts: supervising.effectiveConfig, root }
 }
 export const visible = (agent: Agent) => agent.session.deriveMessages().flatMap(message => message.content).filter(block => block.type === 'text').map(block => block.text).join('\n')

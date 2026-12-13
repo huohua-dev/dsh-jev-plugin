@@ -4,22 +4,24 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import { createVolatile } from '@deepseek-ai/cosmokit'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
+import { createDetachedSession, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
-import SessionStore, { Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { PtcInspectableValue, PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import Subagents from '@deepseek-ai/dsh-subagent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import {
   applyGlobTool, GLOB_MAX_RESULTS, RAW_OUTPUT_MAX_BYTES, SEARCH_GRACE_MS,
   SEARCH_META_MAX_BYTES, SEARCH_STDERR_MAX_BYTES, SEARCH_TIMEOUT_MS,
 } from '@deepseek-ai/dsh-tool-fs-search'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { apply } from '../src/selection.ts'
 import type { JevJudgeOptions, JevJudgeResult } from '../src/index.ts'
 import type { JevRequest } from '../src/types.ts'
+import { mountSessionProjections, mountTools } from './fixtures/host-services.ts'
 
 class BindingRuntime extends PtcRuntime {
   readonly language = 'typescript'
@@ -31,8 +33,12 @@ class BindingRuntime extends PtcRuntime {
   }
 
   async run(request: PtcRunRequest): Promise<PtcRunResult> {
-    this.value = await request.bindings[0]!.functions.glob!({ pattern: '*.ts' })
-    return { logs: [], value: 'glob called' }
+    const result = await request.bindings[0]!.functions.glob!({ pattern: '*.ts' })
+    // Since DSH 0.2.2-rc.3 object results arrive wrapped with their inspection text; a runtime delivers `.value`
+    // to the program (ptc-tool-result-inspection).
+    this.value = result instanceof PtcInspectableValue ? result.value : result
+    // DSH 0.2.2-rc.1 replaced returned `logs` with ordered `output` (ptc-inspect-output).
+    return { output: [], value: 'glob called' }
   }
 }
 
@@ -48,12 +54,14 @@ describe('glob selection through the published DSH PTC bridge', () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await ctx.plugin(LocalFileSystem, { cwd: root })
-    await ctx.plugin(SessionProjectionRegistry)
+    await mountSessionProjections(ctx)
     await ctx.plugin(WorkingDirectory)
     await ctx.plugin(AgentRegistry)
+    // Since DSH 0.2.2-rc.2 live roots come from the subagent tree (`ctx.subagents.rootOf`), not `ctx.agents.roots`.
+    await ctx.plugin(Subagents)
     await ctx.plugin(SessionStore)
     await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime, { mode: 'ptc' })
+    await mountTools(ctx, 'ptc')
     await ctx.plugin(BindingRuntime)
     const runtime = ctx.ptcRuntime as BindingRuntime
 
@@ -104,20 +112,23 @@ describe('glob selection through the published DSH PTC bridge', () => {
 
     const events: SessionEvent[] = []
     ctx.on('session/event', (_session, event) => { events.push(event) })
-    const session = ctx.sessions.create(SessionId('jev-selection-ptc'), { meta: { cwd: root } })
+    // DSH 0.2.3-alpha.3 removed `ctx.sessions.create` (session-construction-data); the testkit publishes through the Store.
+    const session = await createLiveSession(ctx, { id: SessionId('jev-selection-ptc'), meta: { cwd: root } })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'Find the relevant TypeScript file' }],
       source: { kind: 'user' },
     }), { surfaceOp: 'append' })
     session.append('turn/start', { turn: 1 })
     const agent = { ctx, id: 'jev-selection-ptc', session } as Agent
-    ctx.agents.enter(agent, undefined)
+    ctx.agents.enter(agent)
 
-    const result = await ctx.agents.withInitiator(agent, () => ctx.tools.execute({
-      name: 'run_code',
-      arguments: { code: 'return await tools.glob({ pattern: "*.ts" })', description: 'Find files' },
-      agent, signal: new AbortController().signal, callId: ToolCallId('jev-selection-ptc-call'),
+    // Since DSH 0.2.3-alpha.2 `ctx.tools.execute` takes a model-direct batch (tool-registry-roots).
+    const batch = await ctx.agents.withInitiator(agent, () => ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: ToolCallId('jev-selection-ptc-call'), name: 'run_code',
+        arguments: JSON.stringify({ code: 'return await tools.glob({ pattern: "*.ts" })', description: 'Find files' }) }],
+      agent, signal: new AbortController().signal,
     }))
+    const result = batch.results[0]!.result
 
     expect(result.isError).toBe(false)
     expect(requests).toHaveLength(1)
@@ -144,7 +155,7 @@ describe('glob selection through the published DSH PTC bridge', () => {
       && event.data.source.kind === 'jev-file-ranking')).toBe(true))
     expect(session.deriveMessages().at(-1)).toEqual(scoreContext)
     await vi.waitFor(() => expect(events).toHaveLength(session.seq))
-    const replay = Session.create(session.id, events, session.header)
+    const replay = await createDetachedSession(ctx, { id: session.id, header: session.header, seed: events })
     expect(replay.deriveMessages().at(-1)).toEqual(scoreContext)
   })
 })

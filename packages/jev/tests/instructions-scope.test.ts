@@ -12,16 +12,18 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import LlmRuntime, { LlmAdapter, createUserMessage, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import Storage from '@deepseek-ai/dsh-storage'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import Subagents from '@deepseek-ai/dsh-subagent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import JevService from '../src/index.ts'
 import * as instructions from '../src/instructions.ts'
+import { mountSessionProjections, mountTools } from './fixtures/host-services.ts'
 
 interface Body { state: { sources: { id: string; origin: string; text: string; authority: string }[] }; questions: Record<string, object> }
 const cleanup: Array<() => Promise<void>> = []
@@ -56,9 +58,9 @@ async function fixture(mode: 'preset' | 'direct', label: string) {
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
+  await mountSessionProjections(ctx)
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await mountTools(ctx)
   await ctx.plugin(LocalFileSystem, { cwd: root })
   await ctx.plugin(WorkingDirectory)
   await ctx.plugin(UserQuestionService)
@@ -75,7 +77,9 @@ async function fixture(mode: 'preset' | 'direct', label: string) {
   const judge = ctx.jev.judgeOnce.bind(ctx.jev)
   vi.spyOn(ctx.jev, 'judgeOnce').mockImplementation(options => { const result = judge(options); judgmentPromises.push(result); return result })
   await ctx.plugin(instructions)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
+  // DSH 0.2.2-rc.2+ registries no longer list roots(); the subagent service answers which Agent is a live root.
+  await ctx.plugin(Subagents)
   const entry = (candidate: string) => ({ id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions',
     config: { dshHome: join(root, 'home'), maxBytes: 24000, instructionFileCandidates: [candidate], localInstructionFileCandidates: [] } })
   if (mode === 'preset') {

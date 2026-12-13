@@ -3,11 +3,12 @@
  * Usage:
  *   node scripts/validation/bump-harness-version.mjs --target 0.2.1-rc.2 [--peer-range "<range>"]
  *
- * DSH judges plugin compatibility per @deepseek-ai/dsh* peer range with
+ * DSH (0.2.1-alpha.3 and later) judges plugin compatibility by `engines.dsh`
+ * alone when it is present, else per @deepseek-ai/dsh* peer range, with
  * semver.satisfies(runtime, range, { includePrerelease: true }) (dsh-app-boot).
- * The declared peer range is therefore a range, not a list of exact releases:
- * pass --peer-range to set it on every DSH peer in both manifests; omit it to
- * verify the existing range already covers the target. The current development
+ * The declared range is therefore a range, not a list of exact releases:
+ * pass --peer-range to set it as `engines.dsh` and on every DSH peer in both
+ * manifests; omit it to verify the existing ranges already cover the target. The current development
  * version is read from the root manifest's @deepseek-ai/dsh devDependency, and
  * every DSH devDependency pinned to it moves to the target; matching
  * pnpm-workspace.yaml minimumReleaseAgeExclude unions gain the target.
@@ -53,6 +54,19 @@ const changes = []
 for (const { file, manifest } of manifests) {
   const peers = manifest.peerDependencies ?? {}
   const dev = manifest.devDependencies ?? {}
+  const engines = manifest.engines ?? {}
+
+  if (engines.dsh !== undefined || PEER_RANGE !== undefined) {
+    const range = engines.dsh
+    if (PEER_RANGE !== undefined && range !== PEER_RANGE) {
+      engines.dsh = PEER_RANGE
+      manifest.engines = engines
+      changes.push(`${file} engines.dsh: ${range} -> ${PEER_RANGE}`)
+    }
+    if (!satisfies(TARGET, engines.dsh)) {
+      throw new Error(`${file} engines.dsh ${JSON.stringify(engines.dsh)} does not accept ${TARGET}; pass --peer-range to update it`)
+    }
+  }
 
   for (const [name, range] of Object.entries(peers)) {
     if (!isDshPackage(name)) continue

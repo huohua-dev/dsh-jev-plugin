@@ -23,6 +23,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import JevService from '../src/index.ts'
 import * as Shared from '../src/shared-findings.ts'
 import { SharedFindingsStore, sharedFindingsSpec } from '../src/shared-findings-store.ts'
+import { liveRoots } from '../src/agent-roots.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -90,12 +91,13 @@ async function fixture(kind = 'unrelated', enabled = true) {
   let mountedFeature: { dispose: () => Promise<void> } | undefined
   cleanups.push(async () => {
     await mountedFeature?.dispose()
-    await ctx.subagents.drainDescendants(ctx.agents.roots())
+    // The registry lost roots() after 0.2.2-rc.1; resolve live roots through the subagent service instead.
+    await ctx.subagents.drainDescendants(liveRoots(ctx))
     await ctx.fiber.dispose()
   })
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
   await ctx.plugin(JsonlPersistence, { root: join(dir, 'sessions') })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.plugin(Query)
   ctx.provide('settings', { configure: () => () => {} } as never)
   await ctx.plugin(Subagents, {})
@@ -116,8 +118,10 @@ async function fixture(kind = 'unrelated', enabled = true) {
   const business = await opened.mock.results[0]!.value
   async function child(id: string, parent = root) {
     const gate = deferred(); model.gates.set(id, gate)
-    const result = await ctx.subagents.startActivation({ delivery: 'parent', provider: 'spawn', label: id, childId: SessionId(id),
-      request: { parent, maxDepth: 3, prompt: [{ type: 'text', text: 'Work on ' + id }] }, signal: new AbortController().signal })
+    // v0.2.1-rc.2/subagent-activation-options: task fields sit directly on the activation spec.
+    // v0.2.2-alpha.3/subagent-names: message signatures use the model-facing name, so name each child after its id.
+    const result = await ctx.subagents.startActivation({ delivery: 'parent', provider: 'spawn', label: id, name: id, childId: SessionId(id),
+      parent, maxDepth: 3, prompt: [{ type: 'text', text: 'Work on ' + id }], signal: new AbortController().signal })
     const agent = ctx.agents.get(result.childId)!
     await vi.waitFor(() => expect(model.requests.some(request => request.sessionId === id)).toBe(true))
     return { agent, gate }
@@ -432,11 +436,16 @@ it('observes a native subagent report only after its managed activation settles'
   const reporter = await f.child('reporter')
   await f.send(reporter.agent, f.root, 'Previously shared finding')
   await f.root.whenIdle()
-  await f.ctx.plugin(ToolSubagent, { provider: 'spawn', modelSelectionSettings: false })
+  await f.ctx.plugin(ToolSubagent, { provider: 'spawn' })
   const results = new Map<string, ToolExecutionResult>()
   f.ctx.on('tools/result', (exec, result) => { if (exec.agent === f.root) results.set(exec.callId, result) })
   const gate = deferred()
-  f.ctx.on('subagent/start', info => { f.model.gates.set(info.id, gate) })
+  // v0.2.2-alpha.3/subagent-names: delegation results carry the model-facing name, not the Session id.
+  const names = new Map<string, string>()
+  f.ctx.on('subagent/start', info => {
+    f.model.gates.set(info.id, gate)
+    names.set(f.ctx.subagents.namesOf(f.ctx.agents.get(info.id)!).self, info.id)
+  })
   f.model.next.set('root', [
     { type: 'block-start', index: 0, blockType: 'tool-call' },
     { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('native-delegation'), name: 'subagent', arguments: JSON.stringify({ description: 'read evidence', prompt: 'Return a finding' }) } },
@@ -451,9 +460,11 @@ it('observes a native subagent report only after its managed activation settles'
   gate.resolve()
   await vi.waitFor(() => expect(f.findings().some(item => item.source === 'subagent-settled')).toBe(true))
   const finding = f.findings().find(item => item.source === 'subagent-settled')!
-  expect(result?.value).toEqual({ kind: 'activation', subagentId: finding.senderId })
+  expect(result?.value).toEqual({ kind: 'activation', name: expect.any(String) })
+  const name = (result?.value as { name: string }).name
+  expect(names.get(name)).toBe(finding.senderId)
   const durable = f.root.session.snapshotEvents().find(event => event.type === 'tool/result' && event.data.message.toolCallId === 'native-delegation')
-  expect(durable?.type === 'tool/result' && durable.data.message.content).toEqual([{ type: 'text', text: 'started subagent ' + finding.senderId }])
+  expect(durable?.type === 'tool/result' && durable.data.message.content).toEqual([{ type: 'text', text: 'started subagent ' + name }])
   expect(finding.original).toContain('Acknowledged.')
   expect(f.ctx.agents.get(SessionId(finding.senderId)) === undefined).toBe(true)
   await vi.waitFor(() => expect(f.relations()).toHaveLength(1))
@@ -499,7 +510,7 @@ it('requires enabling before a manual retry and does not issue a disabled retry'
   })
   await f.send(a.agent, f.root, 'New finding')
   await vi.waitFor(() => expect(asks).toBe(1))
-  updateVolatile(f.common.config.features, createVolatile({ 'shared-findings': false }))
+  updateVolatile(f.common.effectiveConfig.features, createVolatile({ 'shared-findings': false }))
   decision.resolve()
   await f.root.whenIdle()
   expect(asks).toBe(2)
@@ -610,14 +621,17 @@ it('retains oversized originals but never adopts a truncated relation and asks t
 
 it('keeps simultaneous same-label activation reports tied to their actual child identities', async () => {
   const f = await fixture('support')
-  await f.ctx.plugin(ToolSubagent, { provider: 'spawn', modelSelectionSettings: false })
+  await f.ctx.plugin(ToolSubagent, { provider: 'spawn' })
   const results = new Map<string, ToolExecutionResult>()
   f.ctx.on('tools/result', (exec, result) => { if (exec.agent === f.root) results.set(exec.callId, result) })
   const gates = new Map<string, ReturnType<typeof deferred>>()
+  // v0.2.2-alpha.3/subagent-names: delegation results carry the model-facing name; map it to the Session id.
+  const names = new Map<string, string>()
   f.ctx.on('subagent/start', info => {
     const gate = deferred()
     gates.set(info.id, gate)
     f.model.gates.set(info.id, gate)
+    names.set(f.ctx.subagents.namesOf(f.ctx.agents.get(info.id)!).self, info.id)
   })
   const calls = (items: { id: string; name: string; arguments: object }[]): StreamChunk[] => [
     ...items.flatMap((item, index): StreamChunk[] => [
@@ -636,9 +650,11 @@ it('keeps simultaneous same-label activation reports tied to their actual child 
     const result = results.get(callId)
     expect(result?.isError).toBe(false)
     const value = result?.value
-    if (typeof value !== 'object' || value === null || !('subagentId' in value) || typeof value.subagentId !== 'string') throw new Error('Missing child identity')
-    expect(value).toEqual({ kind: 'activation', subagentId: value.subagentId })
-    return value.subagentId
+    if (typeof value !== 'object' || value === null || !('name' in value) || typeof value.name !== 'string') throw new Error('Missing child identity')
+    expect(value).toEqual({ kind: 'activation', name: value.name })
+    const id = names.get(value.name)
+    if (id === undefined) throw new Error('Unknown child name ' + value.name)
+    return id
   }
   const a = childId('launch-A')
   const b = childId('launch-B')

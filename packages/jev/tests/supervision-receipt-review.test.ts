@@ -7,12 +7,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LlmRuntime, { LlmAdapter, createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import Subagents from '@deepseek-ai/dsh-subagent'
 import GoalService from '@deepseek-ai/dsh-goal'
 import Storage from '@deepseek-ai/dsh-storage'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
@@ -21,6 +22,7 @@ import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import JevService from '../src/index.ts'
 import { JevLedger } from '../src/ledger.ts'
 import * as supervision from '../src/supervision.ts'
+import { mountSessionProjections, mountTools } from './fixtures/host-services.ts'
 
 class ReviewModel extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
@@ -64,10 +66,14 @@ async function harness(resume?: { root: string; id: ReturnType<typeof SessionId>
   await ctx.plugin(Storage)
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
+  await mountSessionProjections(ctx)
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await mountTools(ctx)
   await ctx.plugin(AgentRegistry)
+  // The registry no longer lists runtime roots (removed after 0.2.2-rc.1); agent-roots.ts asks the subagent
+  // service's rootOf() and fails closed without it, so mount it as every production profile does.
+  provideWorkingDirectoryFixture(ctx, root)
+  await ctx.plugin(Subagents, {})
   await ctx.plugin(UserQuestionService)
   await ctx.plugin(GoalService)
   const backend = new JsonStorageBackend(join(root, 'storage'))
@@ -81,12 +87,13 @@ async function harness(resume?: { root: string; id: ReturnType<typeof SessionId>
     credentialRef: 'REVIEW_KEY', timeoutMs: 2000, features: { 'completion-check': true } })
   await ctx.plugin(supervision, { maxSupplementRounds: 1 })
   await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions') })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   const model = new ReviewModel()
   ctx.llm.registerAdapter(['review'], model)
   const agent = resume === undefined
     ? await ctx.agentLoop.create(SessionId('receipt-review'), { provider: 'review', model: 'review' })
-    : (await ctx.agentLoop.resume(ctx, { resumeSessionId: resume.id, agentOptions: { provider: 'review', model: 'review' } })).agent
+    // v0.2.3-alpha.4/agent-creation-registry: AgentLoop.resume() is private; resume through ctx.agents.
+    : (await ctx.agents.resume({ resumeSessionId: resume.id, agentOptions: { provider: 'review', model: 'review' } })).agent
   model.beforeReply = () => agent.session.append('todo/write', { todos: [{ content: 'Verification unfinished', status: 'pending' }] })
   const ask = vi.fn(async () => ({ answers: [{ id: 'jev-resolution', selected: ['取消 / Cancel'] }] }))
   ctx.on('user-questions/request', ask)

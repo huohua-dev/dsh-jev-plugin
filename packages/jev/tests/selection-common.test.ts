@@ -5,26 +5,27 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LlmRuntime, { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import Storage from '@deepseek-ai/dsh-storage'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import Subagents from '@deepseek-ai/dsh-subagent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import {
   applyGlobTool, GLOB_MAX_RESULTS, RAW_OUTPUT_MAX_BYTES, SEARCH_GRACE_MS,
   SEARCH_META_MAX_BYTES, SEARCH_STDERR_MAX_BYTES, SEARCH_TIMEOUT_MS,
 } from '@deepseek-ai/dsh-tool-fs-search'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import JevService from '../src/index.ts'
 import { apply } from '../src/selection.ts'
+import { mountSessionProjections, mountTools } from './fixtures/host-services.ts'
 
 type Reply = { status: number; body: object }
 const cleanups: Array<() => Promise<void>> = []
@@ -56,12 +57,14 @@ async function setup(url: string) {
   await ctx.plugin(Storage)
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(LocalFileSystem, { cwd: root })
-  await ctx.plugin(SessionProjectionRegistry)
+  await mountSessionProjections(ctx)
   await ctx.plugin(WorkingDirectory)
   await ctx.plugin(AgentRegistry)
+  // Since DSH 0.2.2-rc.2 live roots come from the subagent tree (`ctx.subagents.rootOf`), not `ctx.agents.roots`.
+  await ctx.plugin(Subagents)
   await ctx.plugin(SessionStore)
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await mountTools(ctx)
   await ctx.plugin(SkillRegistry)
   await ctx.plugin(UserQuestionService)
   const backend = new JsonStorageBackend(join(root, 'storage'))
@@ -103,22 +106,24 @@ async function setup(url: string) {
   })
   const fileLimit = createVolatile(1)
   apply(ctx, { skillLimit: createVolatile(5), skillMinProbability: createVolatile(0.5), fileCandidates: createVolatile(40), fileLimit })
-  const session = ctx.sessions.create(SessionId('jev-selection-common'), { meta: { cwd: root } })
+  // DSH 0.2.3-alpha.3 removed `ctx.sessions.create` (session-construction-data); the testkit publishes through the Store.
+  const session = await createLiveSession(ctx, { id: SessionId('jev-selection-common'), meta: { cwd: root } })
   session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'Find the relevant TypeScript file' }], source: { kind: 'user' },
   }), { surfaceOp: 'append' })
   const agent = { ctx, id: session.id, session } as Agent
-  ctx.agents.enter(agent, undefined)
+  ctx.agents.enter(agent)
   cleanups.push(async () => {
     await ctx.fiber.dispose()
     unregister()
     await facility.closeAll()
     await backend.close()
   })
-  const glob = () => ctx.agents.withInitiator(agent, () => ctx.tools.execute({
-    name: 'glob', arguments: { pattern: '*.ts' }, agent,
-    signal: new AbortController().signal, callId: ToolCallId('jev-selection-common-glob'),
-  }))
+  // Since DSH 0.2.3-alpha.2 `ctx.tools.execute` takes a model-direct batch (tool-registry-roots).
+  const glob = async () => (await ctx.agents.withInitiator(agent, () => ctx.tools.execute({
+    calls: [{ type: 'tool-call', id: ToolCallId('jev-selection-common-glob'), name: 'glob', arguments: JSON.stringify({ pattern: '*.ts' }) }],
+    agent, signal: new AbortController().signal,
+  }))).results[0]!.result
   return { ctx, glob, fileLimit, spills }
 }
 

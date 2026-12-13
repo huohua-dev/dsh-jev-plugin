@@ -202,7 +202,7 @@ function StepCard({ step, selected, inSegment, t, onDetails, detailsTarget, deta
 }
 
 /** Render the Host's full authorized Session history and persisted Jev annotations. */
-export function StageNavigation({ sessionId, jev, t, openView }: StageNavigationProps) {
+export function StageNavigation({ sessionId, jev, t }: StageNavigationProps) {
   const [loadedSnapshot, setSnapshot] = useState<StageNavigationSnapshot | null>(null)
   const [loadError, setLoadError] = useState(false)
   const [actionError, setActionError] = useState<StageLocaleKey | null>(null)
@@ -269,9 +269,8 @@ export function StageNavigation({ sessionId, jev, t, openView }: StageNavigation
     return () => { active = false; window.clearTimeout(timer); controller.abort() }
   }, [refresh, snapshot?.batch?.id, snapshot?.batch?.status])
 
-  useEffect(() => {
-    if (snapshot?.featureEnabled === false) openView('chat', '')
-  }, [openView, snapshot?.featureEnabled])
+  // DSH 0.2.3+ selects a View only with a focus that View accepts, and Chat accepts none. Disabling the feature
+  // removes this View's registration (watchStageView), after which the shell falls back to Chat by itself.
 
   const selectedTurn = snapshot?.turns.find(turn => turn.id === selectedTurnId)
     ?? snapshot?.turns[snapshot.turns.length - 1]

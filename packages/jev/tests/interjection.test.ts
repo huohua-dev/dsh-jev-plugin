@@ -8,12 +8,15 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import LlmRuntime, { LlmAdapter, createUserMessage, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId, type SessionHeader, type SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId, type SessionHeader, type SessionEvent } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import Subagents from '@deepseek-ai/dsh-subagent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import GoalService from '@deepseek-ai/dsh-goal'
 import * as goalDriver from '@deepseek-ai/dsh-goal-round-driver'
 import * as goalTools from '@deepseek-ai/dsh-tool-goal'
@@ -22,8 +25,9 @@ import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import { JevLedger } from '../src/ledger.ts'
-import JevService from '../src/index.ts'
+import JevService, { type Config as JevConfig } from '../src/index.ts'
 import * as interjection from '../src/interjection.ts'
+import { mountSessionProjections, mountTools } from './fixtures/host-services.ts'
 
 type Entry = StreamChunk[] | ((request: GenerateOptions) => Promise<StreamChunk[]> | StreamChunk[])
 class Model extends LlmAdapter {
@@ -43,7 +47,7 @@ const text = (value: string): StreamChunk[] => [
 ]
 const call = (id: string, name = 'probe', args: object = {}): StreamChunk[] => [
   { type: 'block-start', index: 0, blockType: 'tool-call' },
-  { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId(id), name, arguments: args } },
+  { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId(id), name, arguments: JSON.stringify(args) } },
   { type: 'finish', reason: { kind: 'tool-calls' } },
 ]
 const answer = (value: string) => ({ answers: { route: { choice: value } } })
@@ -76,10 +80,13 @@ async function harness(script: Entry[], replies: Reply[], features: Record<strin
   await ctx.plugin(Storage)
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
+  await mountSessionProjections(ctx)
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await mountTools(ctx)
   await ctx.plugin(AgentRegistry)
+  // DSH 0.2.2-rc.2+ registries no longer list roots(); the subagent service answers rootOf() and needs a directory owner.
+  await ctx.plugin(LocalFileSystem, { cwd: root })
+  await ctx.plugin(WorkingDirectory)
   await ctx.plugin(UserQuestionService)
   await ctx.plugin(GoalService)
   await ctx.plugin(goalDriver)
@@ -107,21 +114,36 @@ async function harness(script: Entry[], replies: Reply[], features: Record<strin
   }
   await ctx.plugin(interjection, counts)
   await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions') })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
+  await ctx.plugin(Subagents)
   const model = new Model(script)
   ctx.llm.registerAdapter(['fixture'], model)
   ctx.tools.register(defineTool({ name: 'probe', description: 'Record a deterministic investigation', parameters: {},
     output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] }, execute: async () => 'No source change; investigation result' }))
   if (resume?.seed !== undefined) { const writer = await ctx.sessionPersistence.create(resume.seed.header); await writer.append(resume.seed.events); await writer.close() }
+  // DSH 0.2.3-alpha.4 (agent-creation-registry): resume through ctx.agents; ctx.agentLoop.resume is private.
   const agent = resume === undefined
     ? await ctx.agentLoop.create(SessionId('routing-fixture'), { provider: 'fixture', model: 'fixture' })
-    : (await ctx.agentLoop.resume(ctx, { resumeSessionId: resume.id, agentOptions: { provider: 'fixture', model: 'fixture' } })).agent
+    : (await ctx.agents.resume({ resumeSessionId: resume.id, agentOptions: { provider: 'fixture', model: 'fixture' } })).agent
   let disposed = false
   const dispose = async () => { if (disposed) return; disposed = true; await ctx.fiber.dispose(); unregister(); await facility.closeAll(); await backend.close() }
   cleanups.push(dispose)
   const send = (value: string) => agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: value }] }))
   const records = () => ctx.jev.listRecords({ sessionId: agent.id, limit: 100 })
-  return { ctx, agent, model, requests, send, records, errors, dispose, features: common.config.features, common, setFeatures, root }
+  return { ctx, agent, model, requests, send, records, errors, dispose, features: (common.effectiveConfig as JevConfig).features, common, setFeatures, root }
+}
+/**
+ * Commit a volatile feature change synchronously, the way cordis-plugin-loader 1.2 `_commitVolatile` does.
+ * Under Cordis 4.2 (DSH 0.3) `entry.fiber` is the thenable wrapper `registry.plugin()` creates over the Fiber,
+ * while listeners report the Fiber itself as `owner.fiber`; the loader therefore filters `loader/volatile-update`
+ * to `entry.fiber.ctx.fiber`, and a filter comparing against the wrapper would reach no listener.
+ */
+function commitVolatileFeatures(h: Awaited<ReturnType<typeof harness>>, features: Record<string, boolean>): void {
+  updateVolatile(h.features, createVolatile(features))
+  const fiber = h.common.ctx.fiber
+  const own: Context = Object.create(fiber.ctx)
+  Reflect.set(own, Context.filter, (owner: Context) => owner.fiber === fiber)
+  fiber.ctx.emit(own, 'loader/volatile-update', [['features']])
 }
 const visible = (agent: Agent) => agent.session.deriveMessages().flatMap(message => message.content).filter(block => block.type === 'text').map(block => block.text).join('\n')
 
@@ -337,10 +359,7 @@ describe('interjection business routing through published AgentLoop and HTTP Jev
     h.ctx.on('session/event', (_session, event) => {
       if (event.type !== 'tool/result' || changed) return
       changed = true
-      const own: Context = Object.create(h.common.ctx)
-      own[Context.filter] = owner => owner.fiber === h.common
-      updateVolatile(h.features, createVolatile({ 'interjection-routing': true }))
-      h.common.ctx.emit(own, 'loader/volatile-update', [['features']])
+      commitVolatileFeatures(h, { 'interjection-routing': true })
     })
     h.release.resolve(); await h.agent.whenIdle()
     expect(h.model.requests).toHaveLength(1)
@@ -367,10 +386,7 @@ describe('interjection business routing through published AgentLoop and HTTP Jev
     h.ctx.on('user-questions/request', async () => {
       prompts++
       if (prompts === 1) {
-        const own: Context = Object.create(h.common.ctx)
-        own[Context.filter] = owner => owner.fiber === h.common
-        updateVolatile(h.features, createVolatile({ 'interjection-routing': false }))
-        h.common.ctx.emit(own, 'loader/volatile-update', [['features']])
+        commitVolatileFeatures(h, { 'interjection-routing': false })
         return { answers: [{ id: 'jev-resolution', selected: ['重试 / Retry'] }] }
       }
       return { answers: [{ id: 'jev-resolution', selected: ['取消 / Cancel'] }] }
@@ -388,10 +404,7 @@ describe('interjection business routing through published AgentLoop and HTTP Jev
     const message = input('Correction in flight')
     h.agent.followup(message)
     await vi.waitFor(() => expect(h.requests).toHaveLength(1))
-    const own: Context = Object.create(h.common.ctx)
-    own[Context.filter] = owner => owner.fiber === h.common
-    updateVolatile(h.features, createVolatile({ 'interjection-routing': false }))
-    h.common.ctx.emit(own, 'loader/volatile-update', [['features']])
+    commitVolatileFeatures(h, { 'interjection-routing': false })
     deferred.resolve(answer('correction')); h.release.resolve(); await h.agent.whenIdle()
     expect(deliveryTurn(h.agent, message.id)).toBe(1)
   })

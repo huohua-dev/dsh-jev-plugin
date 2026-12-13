@@ -6,6 +6,11 @@ import { DecisionResponseError, isJson, knownUsage, parseProtocolResponse, proto
 
 export const JEV_PROVIDER = 'jev-system-one'
 
+/** Jev-specific failure codes are not built-in LLM codes; DSH 0.2.2+ carries them through `fromFailure`. */
+function jevFailure(message: string, code: string, facts: { status?: number } = {}, cause?: unknown): LlmError {
+  return LlmError.fromFailure({ message, code, ...facts }, cause === undefined ? undefined : { cause })
+}
+
 const MAX_RESPONSE_BYTES = 2_000_000
 
 /** Read at most 2 MB of the decompressed response body and decode it as UTF-8. */
@@ -28,7 +33,7 @@ async function readResponseBody(response: Response, signal?: AbortSignal): Promi
     }
   } catch (error) {
     if (error instanceof LlmError) throw error
-    throw new LlmError('Decision response could not be read', signal?.aborted ? 'ABORTED' : 'NETWORK', { cause: error })
+    throw jevFailure('Decision response could not be read', signal?.aborted ? 'ABORTED' : 'NETWORK', {}, error)
   } finally {
     reader.releaseLock()
   }
@@ -73,7 +78,7 @@ export class JevAdapter extends LlmAdapter {
     const limit = connection.connectionId === 'luna-openrouter' ? 200 : request.questions.length
     for (let offset = 0; offset < request.questions.length; offset += limit) {
       if (options.signal?.aborted) throw new LlmError('Decision request was cancelled or timed out', 'ABORTED')
-      if (call.canStart?.() === false) throw new LlmError('Decision feature was disabled before dispatch', 'FEATURE_DISABLED')
+      if (call.canStart?.() === false) throw jevFailure('Decision feature was disabled before dispatch', 'FEATURE_DISABLED')
       const part: JevRequest = { state: request.state, questions: request.questions.slice(offset, offset + limit) }
       const exchange: JevNetworkRecord = { id: randomUUID(), questionIds: part.questions.map(question => question.id),
         requestBody: protocolBody(connection.connectionId, connection.model, part), startedAt: new Date().toISOString(), status: 'pending' }
@@ -81,7 +86,7 @@ export class JevAdapter extends LlmAdapter {
       await this.save(call)
       try {
         if (options.signal?.aborted) throw new LlmError('Decision request was cancelled or timed out', 'ABORTED')
-        if (call.canStart?.() === false) throw new LlmError('Decision feature was disabled before dispatch', 'FEATURE_DISABLED')
+        if (call.canStart?.() === false) throw jevFailure('Decision feature was disabled before dispatch', 'FEATURE_DISABLED')
         exchange.dispatchedAt = new Date().toISOString()
         await this.exchange(exchange, part, connection, options.signal)
         exchange.status = 'succeeded'
@@ -104,7 +109,7 @@ export class JevAdapter extends LlmAdapter {
 
   private async save(call: PendingCall): Promise<void> {
     try { await call.record?.(call.records) }
-    catch (error) { throw new LlmError('Decision network record could not be saved', 'LOG_WRITE_FAILED', { cause: error }) }
+    catch (error) { throw jevFailure('Decision network record could not be saved', 'LOG_WRITE_FAILED', {}, error) }
   }
 
   private async exchange(exchange: JevNetworkRecord, part: JevRequest, connection: JevConnection, signal?: AbortSignal): Promise<void> {
@@ -121,7 +126,7 @@ export class JevAdapter extends LlmAdapter {
       redirect: 'error',
     }).catch(error => {
       if (signal?.aborted) throw new LlmError('Jev request was cancelled or timed out', 'ABORTED')
-      throw new LlmError('Jev service could not be reached', 'NETWORK', { cause: error })
+      throw jevFailure('Jev service could not be reached', 'NETWORK', {}, error)
     })
     exchange.httpStatus = response.status
     const requestId = response.headers.get('x-request-id')
@@ -144,10 +149,10 @@ export class JevAdapter extends LlmAdapter {
         : response.status === 402 ? 'PAYMENT_REQUIRED'
           : response.status === 429 ? 'RATE_LIMIT'
             : response.status >= 500 ? 'SERVER' : 'BAD_REQUEST'
-      throw new LlmError(`Jev service returned HTTP ${response.status}`, code, { status: response.status })
+      throw jevFailure(`Jev service returned HTTP ${response.status}`, code, { status: response.status })
     }
     try { parseProtocolResponse(exchange.rawResponse, part, connection.connectionId) }
-    catch (error) { throw new LlmError('Decision answer failed complete type validation', error instanceof DecisionResponseError ? error.code : 'INVALID_RESPONSE') }
+    catch (error) { throw jevFailure('Decision answer failed complete type validation', error instanceof DecisionResponseError ? error.code : 'INVALID_RESPONSE') }
   }
 
   private envelope(options: GenerateOptions): { nonce: string; request: JevRequest } {

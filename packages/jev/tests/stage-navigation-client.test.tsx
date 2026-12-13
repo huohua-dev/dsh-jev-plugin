@@ -98,11 +98,13 @@ describe('stage navigation view', () => {
     expect(jev.startStageAnalysis).not.toHaveBeenCalled()
   })
 
-  it('returns to native chat without showing stage content if Host disables the feature', async () => {
+  it('shows no stage content and leaves View selection to the shell if Host disables the feature', async () => {
     const openView = vi.fn()
-    render(<StageNavigation sessionId="session" jev={remote({ ...snapshot(), featureEnabled: false })} openView={openView} t={key => stageEn[key]} />)
-    await waitFor(() => { expect(openView).toHaveBeenCalledWith('chat', '') })
+    const jev = remote({ ...snapshot(), featureEnabled: false })
+    render(<StageNavigation sessionId="session" jev={jev} openView={openView} t={key => stageEn[key]} />)
+    await waitFor(() => { expect(jev.getStageNavigation).toHaveBeenCalled() })
     expect(screen.queryByRole('region', { name: 'Stage navigation' })).toBeNull()
+    expect(openView).not.toHaveBeenCalled()
   })
 
   it('keeps all turns in navigation, filters only source, and preserves recorded signals', async () => {

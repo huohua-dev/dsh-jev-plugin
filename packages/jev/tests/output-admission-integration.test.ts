@@ -7,10 +7,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createDetachedSession, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import GoalService from '@deepseek-ai/dsh-goal'
 import { createUserMessage, LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
+import { PtcInspectableValue, PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import * as SpillPolicy from '@deepseek-ai/dsh-spill-policy'
@@ -119,6 +119,13 @@ afterEach(async () => {
   if (failures.length > 0) throw new AggregateError(failures, 'Output integration cleanup failed')
 })
 
+/** Answer every candidate question with a confident omit. */
+function omitAnswers(wire: FixtureWire): object {
+  return Object.fromEntries(Object.keys(wire.questions).map(id => [id, {
+    choice: 'omit', probabilities: { omit: 0.95, keep: 0.03, unknown: 0.02 },
+  }]))
+}
+
 async function localJev(answer?: (wire: FixtureWire) => object | Promise<object>) {
   const received: FixtureWire[] = []
   const server: Server = createServer(async (request, response) => {
@@ -126,9 +133,7 @@ async function localJev(answer?: (wire: FixtureWire) => object | Promise<object>
     for await (const part of request) parts.push(Buffer.from(part))
     const wire = JSON.parse(Buffer.concat(parts).toString()) as FixtureWire
     received.push(wire)
-    const answers = await answer?.(wire) ?? Object.fromEntries(Object.keys(wire.questions).map(id => [id, {
-      choice: 'omit', probabilities: { omit: 0.95, keep: 0.03, unknown: 0.02 },
-    }]))
+    const answers = await answer?.(wire) ?? omitAnswers(wire)
     response.writeHead(200, { 'content-type': 'application/json' })
     response.end(JSON.stringify({ answers }))
   })
@@ -150,8 +155,12 @@ class FixturePtcRuntime extends PtcRuntime {
     return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 120_000 }
   }
   async run(request: PtcRunRequest): Promise<PtcRunResult> {
-    this.innerValue = await request.bindings[0]!.functions.bash!({ command: 'fixture build', description: 'Build fixture' })
-    return { logs: [rawLog], value: { result: 'PROGRAM_RESULT_UNCHANGED' } }
+    const inner: unknown = await request.bindings[0]!.functions.bash!({ command: 'fixture build', description: 'Build fixture' })
+    // DSH 0.2.2-rc.3 ptc-tool-result-inspection: a tool binding may resolve to an inspectable wrapper of its JSON value.
+    this.innerValue = inner instanceof PtcInspectableValue ? inner.value : inner
+    // DSH 0.2.2-rc.1 ptc-inspect-output: runtimes return ordered `output`; the completion value is no longer displayed.
+    // The truncation notice is the run_code result display rendered after the captured logs.
+    return { output: [{ type: 'text', text: rawLog }], value: { result: 'PROGRAM_RESULT_UNCHANGED' }, outputTruncated: true }
   }
 }
 
@@ -181,7 +190,7 @@ async function harness(options: HarnessOptions = {}) {
   await ctx.plugin(GoalService)
   await ctx.plugin(UserQuestions)
   await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions') })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.plugin(Subagents)
   ctx.storage.backend.register('json', new JsonStorageBackend(join(root, 'storage')))
   ctx.provide('storageDomain', new DomainFacility(ctx, { backend: 'json' }))
@@ -522,36 +531,51 @@ describe('output admission through published DSH paths', () => {
   })
 
   it('filters only the PTC outer logs while preserving the program value and result display', async () => {
-    const h = await harness({ enabled: true, ptc: true })
+    const values: unknown[] = []
+    const h = await harness({ enabled: true, ptc: true, beforeAdmission: ctx => {
+      ctx.on('tools/result', (exec, result) => { if (exec.name === 'run_code' && !result.isError) values.push(result.value) })
+    } })
     await h.run()
     expect(h.calls()).toBe(1)
     expect(h.received).toHaveLength(1)
     assertEvidenceMatches(rawLog, h.received[0]!)
-    expect(h.received[0]!.state.outerResultSuffix).toMatchObject({ source: 'run_code-rendered-result-after-logs' })
-    expect(h.saves[0]?.content).toBe(rawLog + h.received[0]!.state.outerResultSuffix?.text)
+    const suffix = h.received[0]!.state.outerResultSuffix
+    expect(suffix).toMatchObject({ source: 'run_code-rendered-result-after-logs' })
+    expect(suffix?.text).toContain('Output was truncated')
+    expect(h.saves[0]?.content).toBe(rawLog + suffix?.text)
     expect(h.runtime?.innerValue).toMatchObject({ kind: 'foreground', stdout: { text: rawLog } })
+    // The canonical run_code value keeps the complete captured logs; only the model-visible content is reduced.
+    expect(values).toEqual([{ logs: [rawLog], outputTruncated: true }])
     const result = h.agent.session.snapshotEvents().find(event => event.type === 'tool/result')
     if (result?.type !== 'tool/result') throw new Error('No durable tool result')
     const delivered = contentText(result.data.message.content)
-    expect(delivered).toContain('PROGRAM_RESULT_UNCHANGED')
+    expect(delivered).toContain('Output was truncated')
     expect(delivered).not.toContain(progress)
     expect(requestToolText(h.model.requests[1])).toBe(delivered)
     expect(h.saves[0]?.content).toContain(rawLog)
-    expect(h.saves[0]?.content).toContain('PROGRAM_RESULT_UNCHANGED')
+    expect(h.saves[0]?.content).toContain('Output was truncated')
     expect(await readFile(h.savePaths[0]!, 'utf8')).toBe(h.saves[0]!.content)
   })
 
   it('skips an entered child Agent while the root feature is enabled', async () => {
     const h = await harness({ enabled: true })
     const id = SessionId('jev-output-child')
-    const session = h.ctx.sessions.create(id, { meta: { cwd: h.root } })
+    // DSH 0.2.3-alpha.3 session-construction-data: Sessions are built from Session data. Since 0.2.1-rc.3
+    // subagent-runtime-ownership the registry has no parent argument; a delegated Session without a live
+    // subagent Activation is never a live root.
+    const session = await createDetachedSession(h.ctx, { id, meta: {
+      cwd: h.root, parentSession: h.agent.id, origin: 'subagent', delegationDepth: 1,
+    } })
     const child = { ...h.agent, id, session, status: 'running' } as Agent
-    const detach = h.ctx.agents.enter(child, h.agent)
+    const detach = h.ctx.agents.enter(child)
     cleanups.push(async () => { detach() })
-    const result = await h.ctx.tools.execute({
-      name: 'bash', arguments: { command: 'fixture build', description: 'Build fixture' },
-      agent: child, signal: new AbortController().signal, callId: ToolCallId('output-child-call'),
+    // DSH 0.2.3-alpha.2 tool-registry-roots: `ctx.tools.execute()` runs a model-direct batch of raw calls.
+    const batch = await h.ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: ToolCallId('output-child-call'), name: 'bash',
+        arguments: JSON.stringify({ command: 'fixture build', description: 'Build fixture' }) }],
+      agent: child, signal: new AbortController().signal,
     })
+    const result = batch.results[0]!.result
     expect(result.isError).toBe(false)
     expect(contentText(result.content)).toBe(rawLog)
     expect(h.received).toHaveLength(0)

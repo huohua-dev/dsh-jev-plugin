@@ -7,28 +7,38 @@ import { Context } from '@deepseek-ai/cordis'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import LlmRuntime, { createUserMessage, ToolCallId, LlmAdapter, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { PtcRuntime, type PtcRunRequest, type PtcRunSpec, type PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
 import Storage from '@deepseek-ai/dsh-storage'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import Subagents from '@deepseek-ai/dsh-subagent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
-import * as ToolWorkingDirectory from '@deepseek-ai/dsh-tool-working-directory'
-import JevService from '../src/index.ts'
+import JevService, { type Config as JevConfig } from '../src/index.ts'
 import * as instructions from '../src/instructions.ts'
+import { mountSessionProjections, mountTools } from './fixtures/host-services.ts'
 
 interface Wire { state: { sources: { id: string; text: string; origin: string }[]; operation: { name: string; arguments: string; cwd: string } }; questions: Record<string, object> }
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn() })
 const user = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
+/** One model-direct call; since DSH 0.2.3-alpha.2 (tool-registry-roots) `ctx.tools.execute` takes a batch of raw calls. */
+async function execute(ctx: Context, agent: Agent, name: string, args: object, callId: string) {
+  const batch = await ctx.agents.withInitiator(agent, () => ctx.tools.execute({
+    calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
+    agent, signal: new AbortController().signal,
+  }))
+  return batch.results[0]!.result
+}
 
 class BindingRuntime extends PtcRuntime {
   readonly language = 'typescript'
@@ -36,7 +46,8 @@ class BindingRuntime extends PtcRuntime {
   resolve(request: PtcRunRequest): PtcRunSpec { return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 120000 } }
   async run(request: PtcRunRequest): Promise<PtcRunResult> {
     const value = await request.bindings[0]!.functions.write!({ file_path: 'product.txt', content: 'ptc wrote' })
-    return { logs: [], value }
+    // DSH 0.2.2-rc.1 (ptc-inspect-output): PtcRunResult reports captured `output` fragments instead of `logs`.
+    return { output: [], value }
   }
 }
 
@@ -76,10 +87,16 @@ async function fixture(ptc = false, sessionDirectory = '', nativeFs = false,
   const ctx = new Context()
   for (const plugin of [Storage, LlmRuntime, AgentRegistry, SessionStore, SystemPrompt, UserQuestionService]) await ctx.plugin(plugin)
   await ctx.plugin(LocalFileSystem, { cwd: root })
-  await ctx.plugin(SessionProjectionRegistry)
+  await mountSessionProjections(ctx)
   if (directory.service !== false) await ctx.plugin(WorkingDirectory)
-  await ctx.plugin(ToolRuntime, { mode: ptc ? 'ptc' : 'native' })
+  // DSH 0.2.3-alpha.2 (tool-registry-roots): ToolRuntime has no `mode`; the root registry selects Native or PTC.
+  await mountTools(ctx, ptc ? 'ptc' : 'native')
   if (ptc) await ctx.plugin(BindingRuntime)
+  // DSH 0.2.2-rc.2+ registries no longer list roots(); live-root membership comes from the subagent service.
+  // Its manager injects `workingDirectory`, so a Host without a directory service cannot mount it: the legacy
+  // variant answers the same public `rootOf` query structurally for this single-root fixture.
+  if (directory.service !== false) await ctx.plugin(Subagents)
+  else ctx.provide('subagents', { rootOf: (agent: Agent) => agent } as never)
   const backend = new JsonStorageBackend(join(root, 'storage'))
   const unregister = ctx.storage.backend.register('json', backend)
   const facility = new DomainFacility(ctx, { backend: 'json' })
@@ -114,21 +131,22 @@ async function fixture(ptc = false, sessionDirectory = '', nativeFs = false,
       execute: (args, exec) => readFile(resolve(exec.agent?.session.header.cwd ?? process.cwd(), args.file_path), 'utf8'),
     }))
   }
-  const session = ctx.sessions.create(SessionId('instructions-' + root), { meta: directory.sessionCwd === false ? {} : { cwd } })
+  // DSH 0.2.3-alpha.3 (session-construction-data): Sessions are published through the Store lifecycle fixture.
+  const session = await createLiveSession(ctx, { id: SessionId('instructions-' + root), meta: directory.sessionCwd === false ? {} : { cwd } })
   session.append('user/message', user(directory.requestText ?? 'Update this project.'), { surfaceOp: 'append' })
   session.append('turn/start', { turn: 1 })
   const agent = { ctx, id: session.id, session, status: 'running', inbox: { nextStep: [], nextTurn: [] }, options: {},
-    steer: vi.fn(), followup: vi.fn(), send: vi.fn() } as never as Agent
-  ctx.agents.enter(agent, undefined)
+    steer: vi.fn(), followup: vi.fn(), send: vi.fn(), inject: vi.fn() } as never as Agent
+  ctx.agents.enter(agent)
   const ask = vi.fn()
   ctx.on('user-questions/request', ask)
   let calls = 0
-  const invoke = (path = 'product.txt', tool = 'write') => ctx.agents.withInitiator(agent, () => ctx.tools.execute({
-    name: ptc ? 'run_code' : tool, arguments: ptc ? { description: 'Write fixture', code: 'await tools.write({file_path:"product.txt",content:"ptc wrote"})' } : tool === 'read' ? { file_path: path } : { file_path: path, content: 'written' },
-    agent, signal: new AbortController().signal, callId: ToolCallId('instruction-' + ++calls),
-  }))
+  const invoke = (path = 'product.txt', tool = 'write') => execute(ctx, agent, ptc ? 'run_code' : tool,
+    ptc ? { description: 'Write fixture', code: 'await tools.write({file_path:"product.txt",content:"ptc wrote"})' } : tool === 'read' ? { file_path: path } : { file_path: path, content: 'written' },
+    'instruction-' + ++calls)
   const step = async (messages: UserMessage[] = []) => {
-    const decision = await agentEvents(ctx, agent).waterfall('agent/pre-step', { messages, turn: 1, step: 2, signal: new AbortController().signal },
+    const decision = await agentEvents(ctx, agent).waterfall('agent/pre-step', { messages, turn: 1, step: 2, signal: new AbortController().signal,
+      modelSelection: { provider: 'fixture', model: 'fixture' } },
       () => Promise.resolve({ kind: 'enter' as const, messages }))
     if (decision.kind === 'enter') for (const message of decision.messages) session.append('user/message', message, { surfaceOp: 'append' })
     return decision.kind === 'enter' ? decision.messages.filter(message => message.source.kind === 'jev-instruction-guidance') : []
@@ -149,7 +167,8 @@ async function fixture(ptc = false, sessionDirectory = '', nativeFs = false,
     hold: () => { held = new Promise<void>(resolve => { release = resolve }); return () => { release?.(); held = undefined } },
     reloadInstructions: async () => { await instructionsFiber.dispose(); instructionsFiber = await ctx.plugin(instructions) },
     status: (value: number) => { status = value }, answer: (value: string) => { override = value },
-    enabled: (value: boolean) => updateVolatile(jev.config.features, createVolatile({ 'instruction-guidance': value })), instructionConfig }
+    // Cordis 4.2 (DSH 0.3): `config` is raw input; the activated volatile references live on `effectiveConfig`.
+    enabled: (value: boolean) => updateVolatile((jev.effectiveConfig as JevConfig).features, createVolatile({ 'instruction-guidance': value })), instructionConfig }
 }
 
 describe('instruction guidance with original Native/PTC pipeline and localhost Jev', () => {
@@ -175,17 +194,14 @@ describe('instruction guidance with original Native/PTC pipeline and localhost J
     const otherCwd = join(f.root, 'other')
     await mkdir(otherCwd)
     await f.rule('Other directory instructions.', 'other/TEAM.md')
-    const otherSession = f.ctx.sessions.create(SessionId('legacy-instructions-other-' + f.root), { meta: { cwd: otherCwd } })
+    const otherSession = await createLiveSession(f.ctx, { id: SessionId('legacy-instructions-other-' + f.root), meta: { cwd: otherCwd } })
     otherSession.append('user/message', user('Update the other project.'), { surfaceOp: 'append' })
     otherSession.append('turn/start', { turn: 1 })
     const other = { ...f.agent, id: otherSession.id, session: otherSession } as Agent
-    f.ctx.agents.enter(other, undefined)
+    f.ctx.agents.enter(other)
     expect((await f.invoke()).isError).toBe(false)
     await f.settled()
-    const second = await f.ctx.agents.withInitiator(other, () => f.ctx.tools.execute({
-      name: 'write', arguments: { file_path: 'product.txt', content: 'other written' }, agent: other,
-      signal: new AbortController().signal, callId: ToolCallId('legacy-other-instructions'),
-    }))
+    const second = await execute(f.ctx, other, 'write', { file_path: 'product.txt', content: 'other written' }, 'legacy-other-instructions')
     expect(second.isError).toBe(false)
     await f.settled(2)
     expect(f.requests).toHaveLength(2)
@@ -228,15 +244,8 @@ describe('instruction guidance with original Native/PTC pipeline and localhost J
     const changed = await realpath(join(f.root, 'changed'))
     await f.rule('Original directory instructions.')
     await f.rule('Changed directory instructions.', 'changed/TEAM.md')
-    await f.ctx.plugin(ToolWorkingDirectory)
-    f.enabled(false)
-    const moved = await f.ctx.agents.withInitiator(f.agent, () => f.ctx.tools.execute({
-      name: 'working_directory', arguments: { cd: 'changed' }, agent: f.agent,
-      signal: new AbortController().signal, callId: ToolCallId('change-instructions-directory'),
-    }))
-    expect(moved.isError).toBe(false)
-    expect(moved.value).toEqual({ cwd: changed })
-    f.enabled(true)
+    // DSH 0.2.2-rc.3 (working-directory-tool-removed): only Host operations move the directory, through the service.
+    expect(await f.ctx.workingDirectory.set(f.agent, 'changed')).toBe(changed)
     expect((await f.invoke()).isError).toBe(false)
     await f.settled()
     expect(await readFile(join(changed, 'product.txt'), 'utf8')).toBe('written')
@@ -431,7 +440,7 @@ describe('instruction guidance with original Native/PTC pipeline and localhost J
   })
   it('delivers once into a real AgentLoop model request without inventing a follow-up turn', async () => {
     const f = await fixture(); await f.rule('Write only in isolated workspace.')
-    await f.ctx.plugin(AgentLoop, { agents: [] })
+    await f.ctx.plugin(AgentLoop, {})
     const seen: GenerateOptions[] = []
     class MainModel extends LlmAdapter {
       async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {

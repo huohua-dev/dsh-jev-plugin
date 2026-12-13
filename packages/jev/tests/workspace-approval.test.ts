@@ -60,7 +60,8 @@ class PtcFixture extends PtcRuntime {
     this.runs++
     this.last = request
     if (this.runInner) await request.bindings[0]!.functions.write!({ file_path: 'inner.txt', content: 'inside', sandbox_permissions: 'danger-full-access', justification: 'Write generated inner file' })
-    return { logs: [], value: 'program ran' }
+    // DSH 0.2.2-rc.1 ptc-inspect-output: runtimes return ordered `output` instead of `logs`.
+    return { output: [], value: 'program ran' }
   }
 }
 class ShellFixture extends ShellExecutor {
@@ -132,10 +133,11 @@ async function fixture(steps: Step[], replies: Reply[], options: { enabled?: boo
   await ctx.plugin(Storage)
   await ctx.plugin(UserQuestions)
   await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions') })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   ctx.storage.backend.register('json', new JsonStorageBackend(join(root, 'storage')))
   ctx.provide('storageDomain', new DomainFacility(ctx, { backend: 'json' }))
-  ctx.provide('profileContext', { dir: join(root, 'profile') } as never)
+  // DSH 0.3 shell-env reports the profile name and install directory (from `installAnchor`) to shell commands.
+  ctx.provide('profileContext', { name: 'fixture', dir: join(root, 'profile'), installAnchor: join(root, 'install', 'package.json') } as never)
   ctx.provide('settings', { configure: () => () => {} } as never)
   ctx.provide('credentials', { resolve: async () => ({ value: 'localhost-fixture', source: 'fixture' }) } as never)
   const jevFiber = await ctx.plugin(JevService, { baseUrl: `http://127.0.0.1:${address.port}/v1/systemone`, model: 'fixture-judge', credentialRef: 'JEV_FIXTURE', timeoutMs: 10_000,
@@ -145,8 +147,9 @@ async function fixture(steps: Step[], replies: Reply[], options: { enabled?: boo
   let detachAgent: (() => void) | undefined
   if (options.captureDetach) {
     const enter = ctx.agents.enter.bind(ctx.agents)
-    vi.spyOn(ctx.agents, 'enter').mockImplementation((agent, owner) => {
-      const detach = enter(agent, owner)
+    // DSH 0.2.1-rc.3 subagent-runtime-ownership: `enter` takes only the Agent.
+    vi.spyOn(ctx.agents, 'enter').mockImplementation(agent => {
+      const detach = enter(agent)
       if (agent.id === SessionId('approval-fixture')) detachAgent = detach
       return detach
     })
@@ -406,7 +409,7 @@ it('hands a still askable request to the human when the feature is disabled duri
   h.ctx.on('approval/request', () => { human++; return Promise.resolve<ApprovalOutcome>('rejected') })
   const pending = h.send()
   await entered.promise
-  updateVolatile(h.jevFiber.config.features as Volatile<Record<string, boolean>>, createVolatile({ 'workspace-approval': false }))
+  updateVolatile(h.jevFiber.effectiveConfig.features as Volatile<Record<string, boolean>>, createVolatile({ 'workspace-approval': false }))
   release.resolve()
   await pending
   expect(human).toBe(1)
@@ -622,7 +625,9 @@ it.each([
   expect(h.outcomes()).toEqual(['allowed-once'])
 })
 
-it.each(['write', 'edit'] as const)('judges the native %s target in the current directory while retaining the original sandbox boundary', async tool => {
+// DSH 0.2.2-rc.4 workspace-write-boundary-follows-root: the write boundary follows the Session's working
+// directory; the immutable header still names the original project.
+it.each(['write', 'edit'] as const)('judges the native %s target in the current directory with the sandbox boundary that follows it', async tool => {
   const args = tool === 'write' ? { content: 'updated' } : { old_string: 'original', new_string: 'updated' }
   const h = await fixture([call('changed-target', tool, { file_path: 'target.txt', ...args,
     sandbox_permissions: 'danger-full-access', justification: 'Update target' }), text('done')], [{ choice: 'approve' }])
@@ -632,7 +637,7 @@ it.each(['write', 'edit'] as const)('judges the native %s target in the current 
   await h.ctx.workingDirectory.set(h.agent, changed)
   await h.send()
   expect(await readFile(join(changed, 'target.txt'), 'utf8')).toBe('updated')
-  expect(h.received[0]?.state.operation).toMatchObject({ cwd: changed, target: join(changed, 'target.txt'), workspaceRoot: h.workspace })
+  expect(h.received[0]?.state.operation).toMatchObject({ cwd: changed, target: join(changed, 'target.txt'), workspaceRoot: changed })
   expect(h.agent.session.header.cwd).toBe(h.workspace)
 })
 
@@ -656,7 +661,8 @@ it.each([
   await h.send()
   expect(h.shell?.workdirs).toEqual([actualCwd])
   expect(h.received[0]?.state.script).toEqual({ status: 'read', path: join(actualCwd, 'scripts', script), content: 'actual script content\n' })
-  expect(h.received[0]?.state.operation).toMatchObject({ cwd: actualCwd, workspaceRoot: h.workspace })
+  // DSH 0.2.2-rc.4 workspace-write-boundary-follows-root: the boundary is the moved working directory.
+  expect(h.received[0]?.state.operation).toMatchObject({ cwd: actualCwd, workspaceRoot: changed })
 })
 
 it('judges the current directory used by the native run_code program', async () => {
@@ -667,7 +673,8 @@ it('judges the current directory used by the native run_code program', async () 
   await h.ctx.workingDirectory.set(h.agent, changed)
   await h.send()
   expect(h.ptc?.last?.cwd).toBe(changed)
-  expect(h.received[0]?.state.operation).toMatchObject({ cwd: changed, workspaceRoot: h.workspace })
+  // DSH 0.2.2-rc.4 workspace-write-boundary-follows-root: the boundary is the moved working directory.
+  expect(h.received[0]?.state.operation).toMatchObject({ cwd: changed, workspaceRoot: changed })
 })
 
 it('does not adopt approval when the committed directory changes during judgment without a visible notice', async () => {
@@ -683,7 +690,9 @@ it('does not adopt approval when the committed directory changes during judgment
   const pending = h.send()
   await entered.promise
   // A committed native directory event remains authoritative even if its notice is unavailable.
-  h.agent.session.append('working-directory/change', { cwd: changed })
+  // DSH 0.2.2-rc.3 working-directory-tool-removed: Host moves record `workspace-root/change`; readers ignore
+  // the deprecated `working-directory/change`.
+  h.agent.session.append('workspace-root/change', { cwd: changed })
   response.resolve({ choice: 'approve' })
   await pending
   expect(human).toBe(1)

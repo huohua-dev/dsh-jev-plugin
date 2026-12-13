@@ -6,24 +6,33 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
 import AgentRegistry, { agentEvents, type Agent, type PreStepDecision } from '@deepseek-ai/dsh-agent'
+import { createDetachedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createAssistantMessage, createUserMessage, ToolCallId, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent, type SessionHeaderMeta } from '@deepseek-ai/dsh-session'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
+import Subagents from '@deepseek-ai/dsh-subagent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { applyGlobTool, applyGrepTool } from '@deepseek-ai/dsh-tool-fs-search'
 import * as toolSkill from '@deepseek-ai/dsh-tool-skill'
-import * as toolWorkingDirectory from '@deepseek-ai/dsh-tool-working-directory'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { apply, Config, inject } from '../src/selection.ts'
 import type { JevJudgeOptions, JevJudgeResult } from '../src/index.ts'
 import type { JevActionReceipt, JevRequest } from '../src/types.ts'
+import { mountSessionProjections, mountTools } from './fixtures/host-services.ts'
 
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const task of cleanup.splice(0).reverse()) await task() })
+
+/**
+ * An unentered Session over the mounted `ctx.sessionData` provider. DSH 0.2.3-alpha.3 removed `Session.create`
+ * (session-construction-data); the fixture Agents below are structural, so their Sessions are never published.
+ */
+function session(ctx: Context, id: SessionId, meta: SessionHeaderMeta, seed?: readonly SessionEvent[]) {
+  return createDetachedSession(ctx, { id, meta: { createdAt: 0, ...meta }, ...seed === undefined ? {} : { seed } })
+}
 
 function subprocess() {
   return {
@@ -68,16 +77,20 @@ async function fixture(
   cleanup.push(() => rm(root, { recursive: true, force: true }))
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await mountTools(ctx)
   await ctx.plugin(LocalFileSystem, { cwd: root })
-  await ctx.plugin(SessionProjectionRegistry)
+  await mountSessionProjections(ctx)
   if (directory.service !== false) await ctx.plugin(WorkingDirectory)
   await ctx.plugin(AgentRegistry)
+  // Since DSH 0.2.2-rc.2 live roots come from the subagent tree (`ctx.subagents.rootOf`), not `ctx.agents.roots`.
+  // The real service injects the working-directory owner; a Host without one keeps every live Agent its own root.
+  if (directory.service !== false) await ctx.plugin(Subagents)
+  else ctx.provide('subagents', { rootOf: (agent: Agent) => agent } as never)
   await ctx.plugin(SkillRegistry)
   if (directory.service !== false) await ctx.plugin(toolSkill)
   else ctx.tools.register(defineTool({ name: 'skill', description: 'Legacy host skill loader marker', parameters: {},
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-    execute: () => 'legacy skill loader',
+    execute: async () => 'legacy skill loader',
   }))
   ctx.provide('subprocess', subprocess() as never)
   ctx.provide('settings', { configure: () => () => {} } as never)
@@ -114,17 +127,14 @@ async function fixture(
   applyGrepTool(ctx, { maxMatches: 100, maxLineBytes: 2_000, maxMetaBytes: 65_536,
     rawOutputMaxBytes: 20_000_000, graceMs: 3_000, stderrMaxBytes: 64 * 1024, timeoutMs: 30_000 })
   const id = SessionId('selection-' + root)
-  const session = Session.create(id, undefined, {
-    version: SESSION_FORMAT_VERSION, id, createdAt: 0,
-    ...directory.sessionCwd === false ? {} : { cwd: root }, isSeeded: false,
-  })
   const agent = {
-    ctx, id, options: {}, session, status: 'running', inbox: {} as Agent['inbox'],
+    ctx, id, options: {}, session: await session(ctx, id, directory.sessionCwd === false ? {} : { cwd: root }),
+    status: 'running', inbox: {} as Agent['inbox'], model: {} as Agent['model'],
     send: () => {}, followup: () => {}, steer: () => {}, inject: () => {}, cancel: () => {},
     runMaintenance: (task: (signal: AbortSignal) => Promise<unknown>) => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
   } as Agent
-  ctx.agents.enter(agent, undefined)
+  ctx.agents.enter(agent)
   cleanup.push(async () => { await ctx.fiber.dispose() })
   return { ctx, agent, root, requests, receipts, enabled, judge, settings }
 }
@@ -148,7 +158,7 @@ function respond(f: Fixture, scores: readonly { probability: number; confidence?
     f.requests.push(request)
     return { kind: 'ok', operationId: 'selection-' + f.requests.length, attemptId: 'attempt', response: {
       answers: request.questions.map((question, index) => {
-        const name = question.prompt.split('Skill: ')[1]?.split('. Description: ')[0]
+        const name = String(question.prompt).split('Skill: ')[1]?.split('. Description: ')[0]
         return { id: question.id, kind: 'noul', ...scores[names === undefined ? index : names.indexOf(name ?? '')]! }
       }),
     } }
@@ -163,7 +173,7 @@ async function step(
   ctx: Context, agent: Agent, pending: UserMessage[] = [], recorded?: SessionEvent[],
 ): Promise<PreStepDecision> {
   const result = await agentEvents(ctx, agent).waterfall('agent/pre-step',
-    { messages: pending, turn: 1, step: 1, signal: new AbortController().signal },
+    { messages: pending, turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'test', model: 'test' } },
     () => Promise.resolve({ kind: 'enter' as const, messages: pending }))
   if (result.kind === 'enter') {
     for (const message of result.messages) {
@@ -175,10 +185,13 @@ async function step(
 }
 
 let call = 0
+/** One model-direct call; since DSH 0.2.3-alpha.2 `ctx.tools.execute` takes a batch (tool-registry-roots). */
 async function invoke(ctx: Context, agent: Agent, name: string, args: object) {
-  return ctx.agents.withInitiator(agent, () => ctx.tools.execute({
-    name, arguments: args, agent, signal: new AbortController().signal, callId: ToolCallId('selection-' + ++call),
+  const batch = await ctx.agents.withInitiator(agent, () => ctx.tools.execute({
+    calls: [{ type: 'tool-call', id: ToolCallId('selection-' + ++call), name, arguments: JSON.stringify(args) }],
+    agent, signal: new AbortController().signal,
   }))
+  return batch.results[0]!.result
 }
 
 describe('selection hooks through host plugin paths', () => {
@@ -192,10 +205,8 @@ describe('selection hooks through host plugin paths', () => {
       get: async () => undefined,
     }))
     const otherId = SessionId('legacy-other-' + root)
-    const other = { ...agent, id: otherId, session: Session.create(otherId, [], {
-      version: SESSION_FORMAT_VERSION, id: otherId, createdAt: 0, cwd: otherCwd, isSeeded: false,
-    }) } as Agent
-    ctx.agents.enter(other, undefined)
+    const other = { ...agent, id: otherId, session: await session(ctx, otherId, { cwd: otherCwd }) } as Agent
+    ctx.agents.enter(other)
     await step(ctx, agent, [user('Choose root skill')])
     await step(ctx, other, [user('Choose other skill')])
     expect(requests).toHaveLength(2)
@@ -296,7 +307,9 @@ describe('selection hooks through host plugin paths', () => {
     expect(noContext.requests).toHaveLength(0)
   })
 
-  it('selects skills from the current directory after the native working_directory tool changes it', async () => {
+  // DSH 0.2.2-rc.3 removed the `working_directory` model tool (working-directory-tool-removed): only Host
+  // operations move a Session's directory, through `ctx.workingDirectory.set`, so these cases move it that way.
+  it('selects skills from the current directory after a Host working-directory change', async () => {
     const { ctx, agent, root, requests, judge } = await fixture()
     // Following the native live directory narrows the catalog to this provider alone, so the
     // fixture's positional 0.1 for the first candidate would drop the very skill under test.
@@ -319,12 +332,9 @@ describe('selection hooks through host plugin paths', () => {
       }],
       get: async () => undefined,
     }))
-    await ctx.plugin(toolWorkingDirectory)
     await step(ctx, agent, [user('Choose a skill for the current directory')])
     expect(JSON.stringify(requests[0])).toContain('original-skill')
-    const moved = await invoke(ctx, agent, 'working_directory', { cd: 'changed' })
-    expect(moved.isError).toBe(false)
-    expect(moved.value).toEqual({ cwd: changed })
+    expect(await ctx.workingDirectory.set(agent, 'changed')).toBe(changed)
     expect(agent.session.header.cwd).toBe(root)
     const next = await step(ctx, agent)
     expect(requests).toHaveLength(2)
@@ -336,11 +346,10 @@ describe('selection hooks through host plugin paths', () => {
     expect(full.value).toEqual({ skills: [{ name: 'changed-skill', description: 'Changed directory skill' }] })
   })
 
-  it('reselects shared skills after a native working-directory change even when their summaries match', async () => {
+  it('reselects shared skills after a Host working-directory change even when their summaries match', async () => {
     const f = await fixture()
     const { ctx, agent, root, requests } = f
     await mkdir(join(root, 'docs'))
-    await ctx.plugin(toolWorkingDirectory)
     registerSkills(ctx, ['build', 'docs'])
     const task = 'Build the project and update its documentation'
     const progress = 'The build is complete. I will update the documentation in docs.'
@@ -354,7 +363,7 @@ describe('selection hooks through host plugin paths', () => {
         content: [{ type: 'text', text: progress }] }),
       stream: [],
     }, { surfaceOp: 'append' })
-    expect((await invoke(ctx, agent, 'working_directory', { cd: 'docs' })).isError).toBe(false)
+    await ctx.workingDirectory.set(agent, 'docs')
     respond(f, [{ probability: 0.1 }, { probability: 0.9 }], ['build', 'docs'])
     const updated = catalogOf(await step(ctx, agent))
     expect(requests).toHaveLength(2)
@@ -388,17 +397,16 @@ describe('selection hooks through host plugin paths', () => {
       }],
       get: async () => undefined,
     }))
-    await ctx.plugin(toolWorkingDirectory)
     const original = catalogOf(await step(ctx, agent, [user('Find the deployment skill')]))
     expect(original?.source).toMatchObject({ entries: [{ name: 'deploy', description: 'Deploy the API service' }] })
 
-    expect((await invoke(ctx, agent, 'working_directory', { cd: 'changed' })).isError).toBe(false)
+    expect(await ctx.workingDirectory.set(agent, 'changed')).toBe(changed)
     const updated = catalogOf(await step(ctx, agent))
     expect(requests[1]?.questions[0]?.prompt).toContain('Deploy the documentation site')
     expect(updated?.source).toMatchObject({ entries: [{ name: 'deploy', description: 'Deploy the documentation site' }] })
 
     expect(catalogOf(await step(ctx, agent, [user('Check deployment again')]))).toBeUndefined()
-    expect((await invoke(ctx, agent, 'working_directory', { cd: root })).isError).toBe(false)
+    await ctx.workingDirectory.set(agent, root)
     const restored = catalogOf(await step(ctx, agent))
     expect(restored?.source).toMatchObject({ entries: [{ name: 'deploy', description: 'Deploy the API service' }] })
     expect(receipts.map(receipt => receipt.id)).toEqual([
@@ -549,12 +557,12 @@ describe('selection hooks through host plugin paths', () => {
     expect(grep.isError).toBe(false)
     expect(requests).toHaveLength(0)
     const childId = SessionId('child-' + root)
-    const childSession = Session.create(childId, [], {
-      version: SESSION_FORMAT_VERSION, id: childId, createdAt: 0, cwd: root, isSeeded: false,
-    })
+    // `ctx.agents.enter` no longer takes a parent: the subagent tree owns membership, and it never treats a
+    // delegated Session (origin `subagent`) as a root of its own.
+    const childSession = await session(ctx, childId, { cwd: root, origin: 'subagent', parentSession: agent.session.id, delegationDepth: 1 })
     childSession.append('user/message', user('Find alpha'), { surfaceOp: 'append' })
     const child = { ...agent, id: childId, session: childSession } as Agent
-    ctx.agents.enter(child, agent)
+    ctx.agents.enter(child)
     const childResult = await invoke(ctx, child, 'glob', { pattern: '*.ts' })
     expect(childResult.isError).toBe(false)
     expect(requests).toHaveLength(0)
@@ -659,11 +667,8 @@ describe('selection hooks through host plugin paths', () => {
       return { ...event, data: { ...event.data, source: { kind, form, entries, fullFingerprint } } }
     })
     const replayId = SessionId('replay-' + root)
-    const replaySession = Session.create(replayId, legacy, {
-      version: SESSION_FORMAT_VERSION, id: replayId, createdAt: 0, cwd: root, isSeeded: false,
-    })
-    const replayAgent = { ...agent, id: replayId, session: replaySession } as Agent
-    ctx.agents.enter(replayAgent, undefined)
+    const replayAgent = { ...agent, id: replayId, session: await session(ctx, replayId, { cwd: root }, legacy) } as Agent
+    ctx.agents.enter(replayAgent)
     expect(catalogOf(await step(ctx, replayAgent))).toBeUndefined()
     expect(requests).toHaveLength(1)
     const replayDecision = await step(ctx, replayAgent, [user('alpha again')])
@@ -671,11 +676,8 @@ describe('selection hooks through host plugin paths', () => {
       && replayDecision.messages.some(message => message.source.kind === 'jev-skill-catalog')).toBe(false)
     expect(requests).toHaveLength(2)
     const freshId = SessionId('fresh-' + root)
-    const freshSession = Session.create(freshId, [], {
-      version: SESSION_FORMAT_VERSION, id: freshId, createdAt: 0, cwd: root, isSeeded: false,
-    })
-    const freshAgent = { ...agent, id: freshId, session: freshSession } as Agent
-    ctx.agents.enter(freshAgent, undefined)
+    const freshAgent = { ...agent, id: freshId, session: await session(ctx, freshId, { cwd: root }) } as Agent
+    ctx.agents.enter(freshAgent)
     const freshDecision = await step(ctx, freshAgent, [user('alpha')])
     expect(freshDecision.kind === 'enter'
       && freshDecision.messages.some(message => message.source.kind === 'jev-skill-catalog')).toBe(true)

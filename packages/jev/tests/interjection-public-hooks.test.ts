@@ -16,11 +16,13 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime, { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { mountSessionProjections, mountTools } from './fixtures/host-services.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -49,12 +51,12 @@ async function harness(model: LocalModel, root?: string) {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
+  await mountSessionProjections(ctx)
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await mountTools(ctx)
   await ctx.plugin(AgentRegistry)
   if (root !== undefined) await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   ctx.llm.registerAdapter(['local-fixture'], model)
   cleanups.push(async () => { model.releaseFirst.resolve(); await ctx.fiber.dispose() })
   return ctx
@@ -241,6 +243,7 @@ describe('released Agent public inbox hooks', () => {
             return unit.putRecord(table, key, value)
           },
           deleteRecord: (table, key) => unit.deleteRecord(table, key),
+          deleteRecords: (table, keys) => unit.deleteRecords(table, keys),
           setGlobal: value => unit.setGlobal(value),
           close: () => unit.close(),
         }
@@ -300,7 +303,8 @@ describe('released Agent public inbox hooks', () => {
     expect((await unit.loadAll()).tables.operations).toEqual({})
     await probe.close()
     // The current value can already be off; it cannot reconstruct the value at input admission.
-    updateVolatile((service.config as Config).features, createVolatile({ 'interjection-routing': false }))
+    // Cordis 4.2 (DSH 0.3): `config` is raw input; the activated volatile references live on `effectiveConfig`.
+    updateVolatile((service.effectiveConfig as Config).features, createVolatile({ 'interjection-routing': false }))
     expect((await ctx.jev.listFeatures())[0]?.enabled).toBe(false)
     expect(agent.inbox.nextTurn.map(item => item.id)).toEqual([input.id])
     lifetime.abort()

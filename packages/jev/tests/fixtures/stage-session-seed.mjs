@@ -10,8 +10,10 @@ import {
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import { Session } from '@deepseek-ai/dsh-session-store'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
 const artifacts = join(root, '.artifacts/stage-validation')
@@ -25,6 +27,9 @@ const workspace = join(artifacts, 'workspace')
 await mkdir(workspace, { recursive: true })
 const context = new Context()
 await context.plugin(JsonlPersistence, { root: join(requiredHome, 'sessions') })
+// DSH 0.2.3-alpha.3 session-construction-data / session-data-package: Sessions are built over Session data,
+// which the persisted provider stores through the mounted persistence backend.
+await context.plugin(PersistedSessionDataService)
 const existing = await context.sessionPersistence.stat(sessionId)
 if (existing !== undefined) {
   process.stdout.write(JSON.stringify({ sessionId, existing: true, home: requiredHome }) + '\n')
@@ -32,14 +37,8 @@ if (existing !== undefined) {
   process.exit(0)
 }
 
-const session = Session.create(sessionId, undefined, {
-  version: SESSION_FORMAT_VERSION,
-  id: sessionId,
-  createdAt: Date.now(),
-  cwd: workspace,
-  isSeeded: false,
-  agentPreset: 'standard',
-})
+const data = await context.sessionData.create(buildSessionHeader(sessionId, { cwd: workspace, agentPreset: 'standard' }))
+const session = Session.fromData(data, { mode: 'create' })
 let clock = Date.now()
 function streamFor(content, finish) {
   const accumulator = new AssistantStreamAccumulator()
@@ -140,12 +139,10 @@ session.append('turn/end', { turn: 4, reason: { kind: 'error', error: {
   code: 'UNKNOWN', message: 'Synthetic fixture model failure after the recorded step',
 } } })
 
-const writer = await context.sessionPersistence.create(session.header)
 try {
-  await writer.append(session.snapshotEvents())
-  await writer.flush()
+  await data.flush()
 } finally {
-  await writer.close()
+  await data.close()
   await context.fiber.dispose()
 }
 process.stdout.write(JSON.stringify({

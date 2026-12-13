@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createVolatile, updateVolatile, type Volatile } from '@deepseek-ai/cosmokit'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import Storage from '@deepseek-ai/dsh-storage'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
@@ -15,6 +17,7 @@ import JevService, { Config, JevError } from '../src/index.ts'
 import { JevLedger, ledgerSpec } from '../src/ledger.ts'
 import type { JevConfigValues, JevRequest } from '../src/types.ts'
 import { routerRequest } from './fixtures/decisions-request.ts'
+import { mountSessionProjections } from './fixtures/host-services.ts'
 
 const request: JevRequest = {
   state: {},
@@ -81,6 +84,9 @@ async function setup(options: { root: string; profile: string; url: string; enab
   const ctx = new Context()
   await ctx.plugin(Storage)
   await ctx.plugin(LlmRuntime)
+  // DSH 0.2.3+: the Agent registry reads projections, which read Session data.
+  await ctx.plugin(MemorySessionDataService)
+  await mountSessionProjections(ctx)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(UserQuestionService)
   const backend = new JsonStorageBackend(options.root)
@@ -101,7 +107,7 @@ async function setup(options: { root: string; profile: string; url: string; enab
     ...options.config,
   })
   const agent = { id: 'fixture-session', session: { id: 'fixture-session', header: { delegationDepth: 0 } } } as Agent
-  ctx.agents.enter(agent, undefined)
+  ctx.agents.enter(agent)
   let disposed = false
   const dispose = async () => {
     if (disposed) return
@@ -112,7 +118,7 @@ async function setup(options: { root: string; profile: string; url: string; enab
     await backend.close()
   }
   cleanups.push(dispose)
-  return { ctx, agent, dispose, jevFiber, config: jevFiber.config as Config, features: jevFiber.config.features as Volatile<Record<string, boolean>> }
+  return { ctx, agent, dispose, jevFiber, config: jevFiber.effectiveConfig as Config, features: jevFiber.effectiveConfig.features as Volatile<Record<string, boolean>> }
 }
 
 async function root() {

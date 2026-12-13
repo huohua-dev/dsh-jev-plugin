@@ -113,7 +113,7 @@ async function fixture(script: ModelEntry[], options: { enabled?: boolean; suppl
   await ctx.plugin(GoalService)
   await ctx.plugin(UserQuestions)
   await ctx.plugin(JsonlPersistence, { root: join(dir, 'sessions') })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.plugin(Subagents)
   ctx.storage.backend.register('json', new JsonStorageBackend(join(dir, 'storage')))
   ctx.provide('storageDomain', new DomainFacility(ctx, { backend: 'json' }))

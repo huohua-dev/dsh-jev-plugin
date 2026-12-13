@@ -7,12 +7,13 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import LlmRuntime, { createAssistantMessage, createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import Storage from '@deepseek-ai/dsh-storage'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
@@ -26,6 +27,7 @@ import * as StageNavigation from '../src/stage-navigation.ts'
 import { buildStageInput, STAGE_RULE_VERSION } from '../src/stage-input.ts'
 import { stageStoreSpec } from '../src/stage-store.ts'
 import { assembleStageHistory } from '../src/stage-history.ts'
+import { mountSessionProjections } from './fixtures/host-services.ts'
 
 class ColdQuery extends SessionQueryEngine {
   override searchSessions(): Promise<never> { return Promise.reject(new Error('Search is outside this fixture')) }
@@ -45,10 +47,10 @@ afterEach(async () => {
 async function persistedSession(root: string, userText = 'Review the stage fixture. Fake secret: sk-0123456789abcdefghijklmnopqrstuvwxyz', argumentsA = '{"id":"a"}'): Promise<{ id: string; cursor: number }> {
   const context = new Context()
   await context.plugin(JsonlPersistence, { root: join(root, 'sessions') })
+  // DSH 0.2.3-alpha.3 session-construction-data: the log is built over Session data, then stored as before.
+  await context.plugin(MemorySessionDataService)
   const id = SessionId('stage-integration-cold')
-  const session = Session.create(id, undefined, {
-    version: 4, id, createdAt: Date.now(), cwd: join(root, 'workspace'), isSeeded: false,
-  })
+  const session = await createUnpublishedSession(context, { id, header: buildSessionHeader(id, { cwd: join(root, 'workspace') }) })
   const emit = (turn: number, step: number, content: Parameters<typeof createAssistantMessage>[0]['content']) => {
     session.append('assistant/message', { turn, step, stream: [],
       message: createAssistantMessage({ source: { provider: 'stage-fixture', model: 'recorded' }, content }),
@@ -103,8 +105,9 @@ async function host(root: string, endpoint: string, options: { config?: Partial<
   await ctx.plugin(SessionStore)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(LlmRuntime)
-  await ctx.plugin(SessionProjectionRegistry)
-  new ColdQuery(ctx)
+  await mountSessionProjections(ctx)
+  // Cordis 4.2 runs `[Service.init]` only for plugin activation, so both Host services are mounted, not constructed.
+  await ctx.plugin(ColdQuery)
   await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions') })
   await ctx.plugin(Storage)
   await ctx.plugin(UserQuestions)
@@ -120,13 +123,19 @@ async function host(root: string, endpoint: string, options: { config?: Partial<
   ctx.provide('attachments', { imageLimits: {}, admitPromptContent: async (content: unknown[]) => content } as never)
   ctx.provide('fileUploads', { registerAgentResolver: () => () => {}, resolve: () => undefined,
     bindPrompt: () => ({ commit: () => {}, [Symbol.dispose]: () => {} }), retirePrompt: () => {} } as never)
-  const controller = new SessionController(ctx, { nativeOpen: false })
+  // DSH 0.3 SessionController also injects remote access, the Typert gateway, and the Workspace registry.
+  ctx.provide('remoteAccess', { allows: () => true } as never)
+  ctx.provide('typertGateway', { getPendingRemoteEvents: () => [] } as never)
+  ctx.provide('workspaceRegistry', { archivedSessionIds: [], list: () => [], get: () => undefined } as never)
+  // DSH 0.2.3-alpha.3 desktop-files-remote: `nativeOpen` moved to workspace-files; a value here fails validation.
+  await ctx.plugin(SessionController, {})
+  const controller = ctx.sessionController
   const jevFiber = await ctx.plugin(JevService, { baseUrl: endpoint, model: 'stage-fixture', credentialRef: 'STAGE_FIXTURE_KEY',
     timeoutMs: 10_000, features: { 'stage-navigation': true }, ...options.config })
   const loaderExport = (StageNavigation as typeof StageNavigation & { default?: typeof StageNavigation.apply }).default ?? StageNavigation
   await options.beforeStages?.(ctx)
   await ctx.plugin(loaderExport)
-  return { ctx, controller, config: jevFiber.config as JevConfig }
+  return { ctx, controller, config: jevFiber.effectiveConfig as JevConfig }
 }
 
 it('uses the pinned native history page and persists one Jev result per complete cold step', async () => {
@@ -168,7 +177,7 @@ it('uses the pinned native history page and persists one Jev result per complete
     const snapshot = await first.ctx.jev.getStageNavigation(seeded.id, signal)
     expect(snapshot.batch?.status).toBe('completed')
     expect(snapshot.turns[0]?.steps.map(step => step.analysis.status)).toEqual(['succeeded', 'succeeded'])
-  })
+  }, { timeout: 3_000 })
   expect(calls).toHaveLength(2)
   const firstStep = (await first.ctx.jev.getStageNavigation(seeded.id, signal)).turns[0]!.steps[0]!
   expect(firstStep.tools).toHaveLength(2)
@@ -213,7 +222,7 @@ it('stops a multi-step batch when the localhost service reports exhausted quota'
   await vi.waitFor(async () => {
     const snapshot = await ctx.jev.getStageNavigation(seeded.id, new AbortController().signal)
     expect(snapshot.batch?.status).toBe('failed')
-  })
+  }, { timeout: 3_000 })
   expect(requests).toBe(1)
 })
 

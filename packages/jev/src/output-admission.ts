@@ -3,6 +3,7 @@ import type { Context, Volatile } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { trySaveFormattedResult } from '@deepseek-ai/dsh-tool-fs-search'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-settings'
 import { isLiveRoot } from './agent-roots.ts'
@@ -32,7 +33,11 @@ export const Config: s<OutputAdmissionConfigValues, Config> = s.object({
 })
 
 type Branch = 'output-admission' | 'test-log-admission'
-interface Target { raw: string; original: string; suffix: string; compose: (filtered: string) => string }
+interface Target {
+  raw: string; original: string; suffix: string; compose: (filtered: string) => string
+  /** Model-visible blocks carrying the filtered logs and any unchanged result display after them. */
+  content: (filtered: string) => ContentBlock[]
+}
 interface Task { text: string; user: string; version: string; complete: boolean; hasGoal: boolean }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -103,16 +108,28 @@ function supported(exec: ToolExecution, result: ToolExecutionResult): boolean {
 function target(exec: ToolExecution, result: ToolExecutionResult, decision: PostToolDecision): Target | undefined {
   if (decision.kind !== 'accept' || decision.value !== undefined || !supported(exec, result)) return undefined
   const content = decision.content ?? result.content
-  if (content.length !== 1 || content[0]?.type !== 'text' || result.content.length !== 1 || result.content[0]?.type !== 'text') return undefined
-  if (decision.content !== undefined && content[0].text !== result.content[0].text) return undefined
-  const text = content[0].text
-  if (exec.name !== 'run_code') return { raw: text, original: text, suffix: '', compose: filtered => filtered }
+  const texts = (blocks: readonly ContentBlock[]) => blocks.every(block => block.type === 'text')
+    ? blocks.map(block => block.type === 'text' ? block.text : '') : undefined
+  const shown = texts(content)
+  const produced = texts(result.content)
+  if (shown === undefined || produced === undefined || shown.length === 0 || shown.length !== produced.length) return undefined
+  if (decision.content !== undefined && shown.some((text, index) => text !== produced[index])) return undefined
+  if (exec.name !== 'run_code') {
+    if (shown.length !== 1) return undefined
+    const text = shown[0]!
+    return { raw: text, original: text, suffix: '', compose: filtered => filtered, content: filtered => [{ type: 'text', text: filtered }] }
+  }
+  // DSH 0.2.2-rc.1 ptc-inspect-output: captured text fragments keep their own line breaks and render
+  // concatenated without separators in the first block; the completion value is no longer displayed, and
+  // truncation or file-sandbox notes follow as separate text blocks. Those later blocks stay unchanged.
   const logs = object(result.value)?.logs
   if (!Array.isArray(logs) || !logs.every(line => typeof line === 'string')) return undefined
-  const raw = logs.join('\n')
-  if (!raw || !text.startsWith(raw) || (text.length > raw.length && text[raw.length] !== '\n')) return undefined
-  const suffix = text.slice(raw.length)
-  return { raw, original: text, suffix, compose: filtered => filtered + suffix }
+  const raw = logs.join('')
+  if (!raw || shown[0] !== raw) return undefined
+  const display = shown.slice(1)
+  const suffix = display.map(text => `\n${text}`).join('')
+  return { raw, original: raw + suffix, suffix, compose: filtered => filtered + suffix,
+    content: filtered => [{ type: 'text', text: filtered }, ...display.map(text => ({ type: 'text' as const, text }))] }
 }
 
 function anchorRequired(span: LogSpan, raw: string, task: string): boolean {
@@ -328,7 +345,7 @@ export function apply(ctx: Context, config: Config): void {
       || textOf(agent).version !== task.version) return decision
     pending.set(exec.token, { operationId, branch, inputChars: codePoints(current.original),
       proposedChars: codePoints(delivered), rules: rules.length, jev: omitted.length, locator: saved.locator })
-    return { kind: 'accept', content: [{ type: 'text', text: delivered }],
+    return { kind: 'accept', content: current.content(filtered),
       ...decision.additionalContexts === undefined ? {} : { additionalContexts: decision.additionalContexts } }
     } catch (error) {
       ctx.logger.warn(`Jev output admission kept original tool result: ${String(error)}`)

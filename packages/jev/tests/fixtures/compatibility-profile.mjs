@@ -121,13 +121,14 @@ export function apply(ctx) {
   }
   ctx.effect(() => ctx.llm.registerAdapter(['jev-compatibility-fixture'], new FixtureModel()))
   const rows = () => [...ctx.loader.entries()].filter(entry => entry.options.name?.startsWith('@dsh-jev/plugin')).map(entry => ({ id: entry.id, name: entry.options.name, state: entry.fiber?.state }))
-  async function runCase(label, cwd, actions, correct = false) {
+  async function runCase(label, cwd, actions, correct = false, beforeInput = undefined) {
     const id = SessionId('compat-' + label + '-' + randomUUID())
     const script = { actions: [...actions, {}], correct, sharedReports: label === 'shared-reports',
       delegationCallIds: new Set(), delegatedChildIds: new Set(), settledChildIds: new Set() }
     scripts.set(id, script)
     const { agent } = await ctx.agents.create({ sessionId: id, agentOptions: { provider: 'jev-compatibility-fixture', model: 'fixture' }, meta: { cwd, agentPreset: 'standard' }, setup: async agentCtx => { await ctx.agentPresets.mount(agentCtx, 'standard') } })
     agents.set(id, agent)
+    await beforeInput?.(agent)
     // An absolute artifact path containing "ok" protects every TAP passing line.
     const approvedFixturePath = relative(cwd, join(root, 'approval-outside.txt'))
     agent.followup(user('Use native tools to read this isolated project, load its own skill, run its fixture scripts, and follow its AGENTS.md. I authorize the single fixture write at ' + approvedFixturePath + ' with danger-full-access for that operation only.'))
@@ -176,9 +177,11 @@ export function apply(ctx) {
       { name: 'read', arguments: { file_path: 'guide.txt' } },
     ], true)
     await runCase('session-b', join(root, 'projects/b'), simple('b'))
-    if (ctx.reflect.get('workingDirectory')) await runCase('native-cwd-switch', join(root, 'projects/a'), [
-      { name: 'working_directory', arguments: { cd: '../b' } }, ...simple('b'),
-    ])
+    // DSH 0.2.2-rc.3 removed the working_directory model tool; only Host operations move a Session's
+    // directory, so this case moves it through the Host service before the task starts.
+    const workingDirectory = ctx.reflect.get('workingDirectory')
+    if (workingDirectory) await runCase('native-cwd-switch', join(root, 'projects/a'), simple('b'), false,
+      agent => workingDirectory.set(agent, '../b'))
     await runCase('native-goal', join(root, 'projects/a'), [
       { name: 'create_goal', arguments: { objective: 'Complete the isolated deterministic native goal fixture.' } },
       { name: 'update_goal', arguments: { status: 'complete' } },

@@ -1,14 +1,34 @@
 /** Current-turn completion review with native loop/Todo and local deterministic judgments. */
 import { describe, expect, it, vi } from 'vitest'
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type RequestMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { childSessionMeta } from '@deepseek-ai/dsh-subagent'
 import { Config } from '../src/supervision.ts'
 import { completionReport, completionVerdict, completionPreflight } from '../src/completion-report.ts'
 import { harness, text, call, answer, visible } from './fixtures/supervision-harness.ts'
 
 const todo = (content: string, status: 'pending' | 'in_progress' | 'completed' = 'pending') =>
   call('todo-' + content, 'todo_write', { todos: [{ content, status }] })
+
+/**
+ * Effective text of one prompt section as the model sees it. Since v0.2.2-rc.5/system-prompt-integrations
+ * later system messages carry section updates (an empty update plus a retirement notice withdraws a
+ * source) while the earlier full system message stays in the request.
+ */
+function effectiveSection(messages: readonly RequestMessage[] | undefined, name: string): string | undefined {
+  let current: string | undefined
+  for (const message of messages ?? []) {
+    if (message.role !== 'system' || message.source.kind !== 'system-prompt') continue
+    if (message.source.reset === true) current = undefined
+    for (const section of message.source.sections ?? []) {
+      if (section.name !== name) continue
+      const block = section.state === 'active' ? message.content[section.contentIndex] : undefined
+      current = block?.type === 'text' ? block.text : undefined
+    }
+  }
+  return current
+}
 
 describe('lightweight completion report', () => {
   it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('rejects invalid supplemental round configuration %s', value => {
@@ -23,7 +43,9 @@ describe('lightweight completion report', () => {
     }, text('Goal final reply')], [], { 'completion-check': true }, { autoTodo: true })
     const diagnostic = await h.ctx.systemPrompt.assemble({})
     expect(JSON.stringify(diagnostic.sections)).not.toContain('When updating an existing Todo')
-    const child = await h.ctx.agents.create({ sessionId: SessionId('completion-child'), parentAgent: h.agent, agentOptions: { provider: 'fixture', model: 'fixture' } })
+    // v0.2.1-rc.2/agent-runtime-owner + v0.2.3-alpha.4/agent-creation-registry: `parentAgent` is gone and runtime
+    // ownership lives in the subagent manager; a delegated child carries the subagent Session metadata instead.
+    const child = await h.ctx.agents.create({ sessionId: SessionId('completion-child'), meta: childSessionMeta(h.agent, 1), agentOptions: { provider: 'fixture', model: 'fixture' } })
     const childPrompt = await h.ctx.systemPrompt.assemble({ agent: child.agent, scope: child.agent })
     expect(JSON.stringify(childPrompt.sections)).not.toContain('When updating an existing Todo')
     await child.dispose()
@@ -41,8 +63,9 @@ describe('lightweight completion report', () => {
     expect(JSON.stringify(h.model.requests[0]?.messages)).toContain('When updating an existing Todo')
     updateVolatile(h.features, createVolatile({ 'completion-check': false }))
     h.send('Another simple task'); await h.agent.whenIdle()
-    const currentSystem = h.model.requests[1]?.messages.filter(message => message.role === 'system')
-    expect(JSON.stringify(currentSystem)).not.toContain('When updating an existing Todo')
+    // The first turn's system message remains in history; the guidance must be withdrawn by a later section update.
+    expect(effectiveSection(h.model.requests[0]?.messages, 'jev-completion-todo')).toContain('When updating an existing Todo')
+    expect(effectiveSection(h.model.requests[1]?.messages, 'jev-completion-todo') ?? '').not.toContain('When updating an existing Todo')
   })
 
   it('accepts the native schema and checks pending Todo only at the stop point, without tools or reasoning', async () => {

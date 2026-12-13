@@ -91,6 +91,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const generated = new Map<string, { relationId: string; recipientId: string; findingId?: string }>()
   const liveEpochs = new Set<string>()
   const receivedAttempts = new Set<string>()
+  // v0.2.2-rc.3/subagent-initial-task-source: a fresh in-process child receives its delegated task as an
+  // `agent-message` from its parent instead of a `user` message. That task is not a shared finding, so one
+  // parent message inserted into a freshly created delegated Session before its first admission is skipped.
+  // Cold resumes announce `resume` and are not marked, so a parent message that wakes a child is still observed.
+  const awaitingTask = new Map<string, SessionId>()
   let disposing = false
   ctx.effect(() => ctx.jev.registerFeature({ id: FEATURE, name: 'Shared finding corrections',
     description: 'Compare already shared reports and messages; correct actual recipients and ask the root to verify unresolved conflicts.' }))
@@ -125,7 +130,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     if (info.local && child !== undefined && foldSubagentDescriptor(child.session.snapshotEvents().filter(event => event.type === 'subagent/descriptor'))?.mode === 'continuable') liveEpochs.add(info.id)
   })
   ctx.on('subagent/end', info => { abortTarget(info.id) })
-  ctx.on('agent/disposed', ({ agent }) => { abortTarget(agent.id); rootDeaths.get(agent.id)?.abort() })
+  ctx.on('agent/created', ({ agent, source }) => {
+    const header = agent.session.header
+    if (source === 'startup' && header.origin === 'subagent' && header.parentSession !== undefined) awaitingTask.set(agent.id, header.parentSession)
+  })
+  ctx.on('agent/inbox/claimed', ({ agent }) => { awaitingTask.delete(agent.id) })
+  ctx.on('agent/disposed', ({ agent }) => { awaitingTask.delete(agent.id); abortTarget(agent.id); rootDeaths.get(agent.id)?.abort() })
 
   async function receipt(relation: SharedRelation, delivery: SharedDelivery): Promise<void> {
     if (relation.operationId === undefined) return
@@ -294,6 +304,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
 
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    if (message.source.kind === 'agent-message' && awaitingTask.get(agent.id) === message.source.senderSessionId) {
+      awaitingTask.delete(agent.id)
+      return
+    }
     if (disposing || !isShared(message)) return
     const source = message.source
     if (source.kind === 'agent-message' && message.content.some(block => block.type === 'text' && automaticPayloads.has(JSON.stringify([source.senderSessionId, agent.id, block.text])))) return

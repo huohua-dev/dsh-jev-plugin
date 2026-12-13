@@ -2,14 +2,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createAssistantMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { apply, Config as OutputConfig, type Config } from '../src/output-admission.ts'
 import type { JevJudgeOptions, JevJudgeOnceResult } from '../src/index.ts'
 import type { JevActionReceipt } from '../src/types.ts'
 import type { OutputAdmissionConfigValues } from '../src/output-admission-types.ts'
+import { mountSessionProjections, mountTools } from './fixtures/host-services.ts'
 
 const progress = Array.from({ length: 48 }, (_, index) => `progress ${index}: ${'.'.repeat(140)}\n`).join('')
 const ordinary = `Start\n${progress}Evidence: do not discard\nDone\n`
@@ -35,8 +37,13 @@ async function fixture(log = ordinary, answer?: (options: JevJudgeOptions) => Pr
   overrides: Partial<OutputAdmissionConfigValues> = {}): Promise<Fixture> {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await mountTools(ctx)
+  // DSH 0.2.3: the Agent registry injects `sessionProjections`, which read `ctx.sessionData`.
+  await ctx.plugin(MemorySessionDataService)
+  await mountSessionProjections(ctx)
   await ctx.plugin(AgentRegistry)
+  // DSH 0.2.1-rc.3 subagent-runtime-ownership: registry tree queries are gone; the subagent tree resolves live roots.
+  ctx.provide('subagents', { rootOf: (agent: Agent) => agent } as never)
   ctx.provide('settings', { configure: () => () => {} } as never)
   const saves: string[] = []
   ctx.provide('spillStore', { saveText: async ({ content }: { content: string }) => {
@@ -63,13 +70,14 @@ async function fixture(log = ordinary, answer?: (options: JevJudgeOptions) => Pr
     noteFailure: async (_id: string, code: string, message: string) => { notes.push({ code, message }) },
   } as never)
   const id = SessionId('output-hook')
-  const session = Session.create(id, undefined, { version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd: process.cwd(), isSeeded: false })
+  // DSH 0.2.3-alpha.3 session-construction-data: Sessions are built from Session data, not `Session.create`.
+  const session = await createUnpublishedSession(ctx, { id, meta: { cwd: process.cwd() } })
   const agent = { ctx, id, options: {}, status: 'running', session, inbox: { nextStep: [], nextTurn: [] },
     send: () => {}, followup: () => {}, steer: () => {}, inject: () => {}, cancel: () => {},
     runMaintenance: (task: (signal: AbortSignal) => Promise<unknown>) => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
   } as Agent
-  ctx.agents.enter(agent, undefined)
+  ctx.agents.enter(agent)
   if (userText) agent.session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: userText }] }), { surfaceOp: 'append' })
   ctx.tools.register(defineTool({ name: 'bash', description: 'Fixture output', parameters: {
     command: { type: 'string', required: true },
@@ -94,11 +102,13 @@ async function fixture(log = ordinary, answer?: (options: JevJudgeOptions) => Pr
   cleanup.push(async () => { await ctx.fiber.dispose() })
   let sequence = 0
   const run = async (signal = new AbortController().signal, jobKind?: string) => {
-    const result = await ctx.agents.withInitiator(agent, () => ctx.tools.execute({
-      name: jobKind === undefined ? 'bash' : 'job_output',
-      arguments: jobKind === undefined ? { command: 'fixture build' } : { kind: jobKind },
-      agent, signal, callId: ToolCallId(`fixture-${++sequence}`),
+    // DSH 0.2.3-alpha.2 tool-registry-roots: `ctx.tools.execute()` runs a model-direct batch of raw calls.
+    const batch = await ctx.agents.withInitiator(agent, () => ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: ToolCallId(`fixture-${++sequence}`), name: jobKind === undefined ? 'bash' : 'job_output',
+        arguments: JSON.stringify(jobKind === undefined ? { command: 'fixture build' } : { kind: jobKind }) }],
+      agent, signal,
     }))
+    const result = batch.results[0]!.result
     return result.content[0]?.type === 'text' ? result.content[0].text : ''
   }
   return { ctx, agent, enabled, calls, records, receipts, saves, notes, limits: config, run }
