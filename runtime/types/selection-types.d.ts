@@ -1,6 +1,6 @@
 /** Profile settings for skill-catalog filtering and glob-result ranking. */
 export interface SelectionConfigValues {
-    /** Maximum skill summaries shown after Jev filters the catalogue. */
+    /** Maximum eligible skill summaries selected before visible-summary deduplication. */
     skillLimit: number;
     /** Relevance probability (0–1) a skill needs to be shown; when none reaches it, no summary is published. */
     skillMinProbability: number;

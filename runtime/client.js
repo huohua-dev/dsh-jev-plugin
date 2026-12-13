@@ -9098,30 +9098,30 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			const [items, setItems] = (0, react.useState)([]);
 			const [nextCursor, setNextCursor] = (0, react.useState)();
 			const [loading, setLoading] = (0, react.useState)(false);
-			const [error, setError] = (0, react.useState)("");
+			const [failedQuery, setFailedQuery] = (0, react.useState)(null);
 			const [selected, setSelected] = (0, react.useState)("");
 			const [detail, setDetail] = (0, react.useState)(null);
 			const [detailLoading, setDetailLoading] = (0, react.useState)(false);
 			const [detailError, setDetailError] = (0, react.useState)("");
 			const queryGeneration = (0, react.useRef)(0);
 			const detailGeneration = (0, react.useRef)(0);
-			const query = (0, react.useCallback)(async (nextFilter, append) => {
+			const query = (0, react.useCallback)(async (nextFilter) => {
 				const generation = ++queryGeneration.current;
 				setLoading(true);
-				setError("");
+				setFailedQuery(null);
 				try {
 					const page = await jev.listRecords(nextFilter);
 					if (generation !== queryGeneration.current) return;
-					setItems((previous) => append ? [...previous, ...page.items] : page.items);
+					setItems((previous) => nextFilter.cursor === void 0 ? page.items : [...previous, ...page.items]);
 					setNextCursor(page.nextCursor);
 				} catch {
-					if (generation === queryGeneration.current) setError(t("recordsFailed"));
+					if (generation === queryGeneration.current) setFailedQuery(nextFilter);
 				} finally {
 					if (generation === queryGeneration.current) setLoading(false);
 				}
-			}, [jev, t]);
+			}, [jev]);
 			(0, react.useEffect)(() => {
-				query({ limit: PAGE_SIZE }, false);
+				query({ limit: PAGE_SIZE });
 				jev.listFeatures().then(setFeatures, () => {});
 				return () => {
 					queryGeneration.current++;
@@ -9134,10 +9134,14 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				if (featureId) next.featureId = featureId;
 				if (status) next.status = status;
 				if (sessionId.trim()) next.sessionId = sessionId.trim();
+				if (next.featureId !== filter.featureId || next.status !== filter.status || next.sessionId !== filter.sessionId) {
+					setItems([]);
+					setNextCursor(void 0);
+				}
 				setFilter(next);
 				setSelected("");
 				setDetail(null);
-				query(next, false);
+				query(next);
 			};
 			const openDetail = async (id) => {
 				const generation = ++detailGeneration.current;
@@ -9227,29 +9231,29 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 								children: t("applyFilters")
 							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button, {
 								onClick: () => {
-									query(filter, false);
+									query(filter);
 								},
 								disabled: loading,
 								children: t("refresh")
 							})]
 						}),
-						error && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("p", {
+						failedQuery && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("p", {
 							role: "alert",
 							className: JevPage_module_css_default.notice,
 							children: [
-								error,
+								t("recordsFailed"),
 								" ",
 								/* @__PURE__ */ (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button, {
 									size: "sm",
 									onClick: () => {
-										query(filter, false);
+										query(failedQuery);
 									},
 									children: t("retry")
 								})
 							]
 						}),
 						loading && items.length === 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Loading, { label: t("loading") }),
-						!loading && !error && items.length === 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("p", {
+						!loading && !failedQuery && items.length === 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("p", {
 							className: JevPage_module_css_default.empty,
 							children: t("noRecords")
 						}),
@@ -9299,7 +9303,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 									query({
 										...filter,
 										cursor: nextCursor
-									}, true);
+									});
 								},
 								children: loading ? t("loading") : t("loadMore")
 							})
@@ -9631,6 +9635,9 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		//#endregion
 		//#region src/client/StageNavigation.tsx
 		/** Session-bound, read-only source viewer with explicit Jev stage analysis actions. */
+		function matchesDetailsTarget(open, target) {
+			return open?.stepId === target.stepId && open.kind === target.kind && open.recordId === target.recordId && open.operationId === target.operationId;
+		}
 		const LABEL_KEYS = {
 			input_parsing: "stageInputParsing",
 			problem_understanding: "stageProblemUnderstanding",
@@ -9770,8 +9777,21 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				})]
 			});
 		}
-		function StepCard({ step, selected, inSegment, t, onDetails, detailsOpen, previousDetailsOpen, detail, detailLoading, detailFailed }) {
+		function StepCard({ step, selected, inSegment, t, onDetails, detailsTarget, detail, detailLoading, detailFailed }) {
 			const analysis = step.analysis;
+			const current = {
+				stepId: step.id,
+				kind: "current",
+				recordId: analysis.recordId,
+				operationId: analysis.operationId
+			};
+			const previous = {
+				stepId: step.id,
+				kind: "previous",
+				recordId: analysis.previousResult?.recordId
+			};
+			const detailsOpen = matchesDetailsTarget(detailsTarget, current);
+			const previousDetailsOpen = matchesDetailsTarget(detailsTarget, previous);
 			return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("article", {
 				"data-step-id": step.id,
 				className: [
@@ -9901,7 +9921,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 								className: StageNavigation_module_css_default.textButton,
 								type: "button",
 								onClick: () => {
-									onDetails(analysis.previousResult.recordId);
+									onDetails(previous);
 								},
 								"aria-expanded": previousDetailsOpen,
 								children: previousDetailsOpen ? t("closeDetails") : t("viewPreviousRecord")
@@ -9981,7 +10001,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 									className: StageNavigation_module_css_default.textButton,
 									type: "button",
 									onClick: () => {
-										onDetails();
+										onDetails(current);
 									},
 									"aria-expanded": detailsOpen,
 									children: detailsOpen ? t("closeDetails") : t("details")
@@ -10064,7 +10084,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			});
 		}
 		/** Render the Host's full authorized Session history and persisted Jev annotations. */
-		function StageNavigation({ sessionId, jev, t, openView }) {
+		function StageNavigation({ sessionId, jev, t }) {
 			const [loadedSnapshot, setSnapshot] = (0, react.useState)(null);
 			const [loadError, setLoadError] = (0, react.useState)(false);
 			const [actionError, setActionError] = (0, react.useState)(null);
@@ -10141,9 +10161,6 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				snapshot?.batch?.id,
 				snapshot?.batch?.status
 			]);
-			(0, react.useEffect)(() => {
-				if (snapshot?.featureEnabled === false) openView("chat", "");
-			}, [openView, snapshot?.featureEnabled]);
 			const selectedTurn = snapshot?.turns.find((turn) => turn.id === selectedTurnId) ?? snapshot?.turns[snapshot.turns.length - 1];
 			const selectedSegment = (0, react.useMemo)(() => selectedTurn ? stageNavigationItems(selectedTurn) : [], [selectedTurn]).find((item) => item.kind === "segment" && item.id === selectedSegmentId);
 			const segmentStepIds = new Set(selectedSegment?.kind === "segment" ? selectedSegment.segment.steps.map((step) => step.id) : []);
@@ -10220,19 +10237,17 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					if (activeSession.current === sessionId && sequence === actionSequence.current) setBusy(false);
 				}
 			};
-			const toggleDetails = async (stepId, recordId) => {
+			const toggleDetails = async (target) => {
 				const sequence = ++detailSequence.current;
-				if (detailsTarget?.stepId === stepId && detailsTarget.recordId === recordId) {
+				if (matchesDetailsTarget(detailsTarget, target)) {
 					setDetailsTarget(null);
 					return;
 				}
-				setDetailsTarget({
-					stepId,
-					...recordId === void 0 ? {} : { recordId }
-				});
+				setDetailsTarget(target);
 				setDetail(void 0);
 				setDetailLoading(true);
 				setDetailFailed(false);
+				const { stepId, recordId } = target;
 				try {
 					const result = recordId === void 0 ? await jev.getStageAnalysisRecord(sessionId, stepId) : await jev.getStageAnalysisRecord(sessionId, stepId, recordId);
 					if (activeSession.current === sessionId && sequence === detailSequence.current) setDetail(result);
@@ -10533,11 +10548,10 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 									t,
 									selected: selectedStepId === step.id,
 									inSegment: segmentStepIds.has(step.id),
-									onDetails: (recordId) => {
-										toggleDetails(step.id, recordId);
+									onDetails: (target) => {
+										toggleDetails(target);
 									},
-									detailsOpen: detailsTarget?.stepId === step.id && detailsTarget.recordId === void 0,
-									previousDetailsOpen: detailsTarget?.stepId === step.id && detailsTarget.recordId !== void 0,
+									detailsTarget,
 									detail: detailsTarget?.stepId === step.id ? detail : void 0,
 									detailLoading: detailsTarget?.stepId === step.id && detailLoading,
 									detailFailed: detailsTarget?.stepId === step.id && detailFailed
@@ -10923,7 +10937,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			applyFilters: "Apply filters",
 			refresh: "Refresh",
 			noRecords: "No decision records match these filters.",
-			recordsFailed: "Could not refresh records. Existing records are still shown.",
+			recordsFailed: "Could not load decision records.",
 			loadMore: "Load more",
 			details: "Details",
 			closeDetails: "Close details",
@@ -11097,7 +11111,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			applyFilters: "应用筛选",
 			refresh: "刷新",
 			noRecords: "没有符合条件的判断记录",
-			recordsFailed: "无法刷新记录，已保留现有内容",
+			recordsFailed: "无法加载判断记录",
 			loadMore: "加载更多",
 			details: "详情",
 			closeDetails: "关闭详情",

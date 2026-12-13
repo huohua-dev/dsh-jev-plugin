@@ -1,4 +1,4 @@
-import { type Context } from '@deepseek-ai/cordis';
+import { Context } from '@deepseek-ai/cordis';
 import s from '@deepseek-ai/schemastery';
 /** Bounded evidence collection; omitted instructions make the check undetermined. */
 export interface Config {

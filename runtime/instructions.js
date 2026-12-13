@@ -1,6 +1,6 @@
-import { n as JevError } from "./types-Bf-UMMSE.js";
+import { n as JevError } from "./types-5cG40sni.js";
 import { r as liveRoots, t as isLiveRoot } from "./agent-roots-BuD7ZwFU.js";
-import "@deepseek-ai/cordis";
+import { Context } from "@deepseek-ai/cordis";
 import s from "@deepseek-ai/schemastery";
 import { createHash } from "node:crypto";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -200,14 +200,14 @@ async function evidence(ctx, exec, config, pending = []) {
 	if (loader === void 0) throw new JevError("INSTRUCTIONS_UNAVAILABLE", "Active instruction loader configuration is unavailable");
 	const scopeChain = scopeChainOf(scopeOf(agent.ctx));
 	const fibers = [.../* @__PURE__ */ new Set([...agent.ctx.registry.get(hostInstructions)?.fibers ?? [], ...[...loader.entries()].filter((entry) => entry.options.name === "@deepseek-ai/dsh-agent-instructions").flatMap((entry) => entry.fiber === void 0 ? [] : [entry.fiber])])].filter((fiber) => {
-		if (fiber.state !== 2 || fiber.ctx.root !== agent.ctx.root) return false;
+		if (fiber.state !== 2 || fiber.ctx[Context.root] !== agent.ctx[Context.root]) return false;
 		const scope = scopeOf(fiber.ctx);
 		return scope === void 0 || scopeChain.includes(scope);
-	});
+	}).filter((fiber, index, active) => active.findIndex((other) => other.uid === fiber.uid) === index);
 	if (fibers.length > 1) throw new JevError("INSTRUCTIONS_UNAVAILABLE", "Multiple instruction loaders apply to this Agent scope");
 	const fiber = fibers[0];
 	if (fiber !== void 0) {
-		const actual = Config$1(fiber.config);
+		const actual = Config$1(fiber.effectiveConfig ?? fiber.config);
 		const fs = ctx.get("fs");
 		if (fs === void 0) throw new JevError("INSTRUCTIONS_UNAVAILABLE", "Instruction filesystem provider is unavailable");
 		const files = /* @__PURE__ */ new Map();
@@ -341,7 +341,7 @@ function apply(ctx, config) {
 		executionSignals.delete(exec.token);
 	});
 	ctx.on("tools/pre-execute", (incoming, next) => {
-		const inherited = incoming.parent === void 0 ? void 0 : executionSignals.get(incoming.parent);
+		const inherited = incoming.parent === void 0 ? void 0 : executionSignals.get(incoming.parent.token);
 		const signal = incoming.agent === void 0 ? incoming.signal : stateOf(incoming.agent).signal ?? inherited ?? incoming.signal;
 		executionSignals.set(incoming.token, signal);
 		const exec = {

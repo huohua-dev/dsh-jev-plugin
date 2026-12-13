@@ -1,4 +1,5 @@
 /** Session-bound, read-only source viewer with explicit Jev stage analysis actions. */
+import React from 'react';
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type { StageAnalysisRecord, StageAnalysisRequest, StageBatchState, StageNavigationSnapshot } from '../stage-types.ts';
 /** Host commands available only for the active, authorized Session. */
@@ -16,5 +17,5 @@ export interface StageNavigationFace {
 /** Locale and Host Remote face of the Session view. */
 export type StageNavigationProps = PropsRuntime<'conversation.view'> & PropsLocale<'jev.stage'> & InjectFace<StageNavigationFace>;
 /** Render the Host's full authorized Session history and persisted Jev annotations. */
-export declare function StageNavigation({ sessionId, jev, t, openView }: StageNavigationProps): import("react/jsx-runtime").JSX.Element | null;
+export declare function StageNavigation({ sessionId, jev, t }: StageNavigationProps): React.JSX.Element | null;
 //# sourceMappingURL=StageNavigation.d.ts.map

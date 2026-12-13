@@ -44,16 +44,16 @@ declare const relationSchema: z.ZodObject<{
     newerId: z.ZodString;
     state: z.ZodEnum<{
         pending: "pending";
+        interrupted: "interrupted";
         resolved: "resolved";
         unresolved: "unresolved";
-        interrupted: "interrupted";
     }>;
     kind: z.ZodOptional<z.ZodEnum<{
-        replacement: "replacement";
         conflict: "conflict";
+        unknown: "unknown";
+        replacement: "replacement";
         support: "support";
         unrelated: "unrelated";
-        unknown: "unknown";
     }>>;
     basis: z.ZodOptional<z.ZodString>;
     operationId: z.ZodOptional<z.ZodString>;
@@ -117,7 +117,7 @@ export declare function sharedFindingsSpec(profileDir: string): {
             rootId: string;
             olderId: string;
             newerId: string;
-            state: "pending" | "resolved" | "unresolved" | "interrupted";
+            state: "pending" | "interrupted" | "resolved" | "unresolved";
             deliveries: {
                 recipientId: string;
                 state: "unconfirmed" | "queued" | "model-received" | "not-delivered";
@@ -126,7 +126,7 @@ export declare function sharedFindingsSpec(profileDir: string): {
                 reason?: string | undefined;
             }[];
             at: string;
-            kind?: "replacement" | "conflict" | "support" | "unrelated" | "unknown" | undefined;
+            kind?: "conflict" | "unknown" | "replacement" | "support" | "unrelated" | undefined;
             basis?: string | undefined;
             operationId?: string | undefined;
         }>;

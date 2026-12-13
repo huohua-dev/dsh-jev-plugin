@@ -1,4 +1,4 @@
-import { n as JevError } from "./types-Bf-UMMSE.js";
+import { n as JevError } from "./types-5cG40sni.js";
 import { r as liveRoots, t as isLiveRoot } from "./agent-roots-BuD7ZwFU.js";
 import s from "@deepseek-ai/schemastery";
 import { createHash } from "node:crypto";
@@ -326,7 +326,9 @@ function apply(ctx, config) {
 		mode(state, ctx.jev.isFeatureEnabled(FEATURE), status === "running");
 		if (status === "running") state.abortedActivity = false;
 		if (status === "idle") {
-			if (state.abortedActivity || state.signal?.aborted) for (const entry of state.entries.values()) remove(state, entry, "cancelled", "宿主停止已取消分流 / Host stop cancelled routing");
+			const wasStopped = state.abortedActivity || state.signal?.aborted;
+			state.signal = void 0;
+			if (wasStopped) for (const entry of state.entries.values()) remove(state, entry, "cancelled", "宿主停止已取消分流 / Host stop cancelled routing");
 			if (state.retryAfterEdit && !stopping) {
 				state.retryAfterEdit = false;
 				const item = agent.inbox.nextStep[0] ?? agent.inbox.nextTurn[0];

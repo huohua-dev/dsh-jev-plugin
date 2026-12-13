@@ -1,4 +1,5 @@
 /** Jev bundle settings, feature catalogue, and bounded decision-record browser. */
+import React from 'react';
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client';
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type { SupervisionConfigValues } from '../supervision-types.ts';
@@ -31,5 +32,5 @@ export interface JevPageFace {
 /** Props assembled by the bundle slot and locale renderer. */
 export type JevPageProps = PropsRuntime<'plugins.bundle.config'> & PropsLocale<'jev.plugin'> & InjectFace<JevPageFace>;
 /** Render one plugin-owned page inside the Host Plugins bundle detail. */
-export declare function JevPage(props: JevPageProps): import("react/jsx-runtime").JSX.Element | null;
+export declare function JevPage(props: JevPageProps): React.JSX.Element | null;
 //# sourceMappingURL=JevPage.d.ts.map

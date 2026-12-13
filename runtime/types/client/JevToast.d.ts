@@ -1,4 +1,5 @@
 /** Frame-wide feedback for completed Jev settings writes. */
+import React from 'react';
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store';
 import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 /** One transient success message retained outside the plugin detail page. */
@@ -14,5 +15,5 @@ export interface JevToastFace {
     dismiss: () => void;
 }
 /** Render the current message in the Host overlay. */
-export declare function JevToast({ useJevToast, dismiss }: PropsRuntime<'shell.overlay'> & InjectFace<JevToastFace>): import("react/jsx-runtime").JSX.Element | null;
+export declare function JevToast({ useJevToast, dismiss }: PropsRuntime<'shell.overlay'> & InjectFace<JevToastFace>): React.JSX.Element | null;
 //# sourceMappingURL=JevToast.d.ts.map

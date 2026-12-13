@@ -72,8 +72,9 @@ function taskContext(agent, pending = []) {
     }).filter(item => item.text.length > 0).sort((a, b) => a.position - b.position)
         .map(({ role, text }) => ({ role, text }));
 }
-function fingerprint(entries) {
-    return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+function fingerprint(cwd, skills) {
+    const entries = skills.map(({ name, description }) => ({ name, description }));
+    return createHash('sha256').update(JSON.stringify(cwd === undefined ? entries : { cwd, entries })).digest('hex');
 }
 function latestSelectedCatalog(agent) {
     for (const message of agent.session.deriveMessages().reverse()) {
@@ -88,9 +89,9 @@ function latestSelectedCatalog(agent) {
     }
     return undefined;
 }
-/** Names from catalogs still visible to this Agent after compaction and replay. */
-function injectedSkillNames(agent) {
-    const names = new Set();
+/** Latest descriptions from catalogs still visible to this Agent after compaction and replay. */
+function visibleSkillDescriptions(agent) {
+    const descriptions = new Map();
     for (const message of agent.session.deriveMessages()) {
         if (message.role !== 'user')
             continue;
@@ -100,12 +101,14 @@ function injectedSkillNames(agent) {
         if (!Array.isArray(entries))
             continue;
         for (const entry of entries) {
-            if (typeof entry === 'object' && entry !== null && 'name' in entry && typeof entry.name === 'string') {
-                names.add(entry.name);
+            if (typeof entry === 'object' && entry !== null
+                && 'name' in entry && typeof entry.name === 'string'
+                && 'description' in entry && typeof entry.description === 'string') {
+                descriptions.set(entry.name, entry.description);
             }
         }
     }
-    return names;
+    return descriptions;
 }
 function validAnswers(items, response) {
     return response.answers.length === items.length && response.answers.every((answer, index) => answer.id === 'candidate-' + index && answer.kind === 'noul');
@@ -130,7 +133,7 @@ function selectedCatalog(items, fullFingerprint, total, selectedCount, minProbab
         source: { kind: 'jev-skill-catalog', form: 'catalog', entries, fullFingerprint },
         content: [{ type: 'text', text: [
                     '<system-reminder>',
-                    'Jev selected ' + selectedCount + ' of ' + total + ' model-invocable skills with relevance probability at least ' + minProbability + '. These ' + items.length + ' new summaries supplement the catalogs already visible in this session. Probabilities estimate relevance, not task success.',
+                    'Jev selected ' + selectedCount + ' of ' + total + ' model-invocable skills with relevance probability at least ' + minProbability + '. These ' + items.length + ' new summaries supplement the catalogs already visible in this session. Use the latest summary for any repeated skill name. Probabilities estimate relevance, not task success.',
                     '<available_skills>', ...lines, '</available_skills>',
                     'Call the skill tool with an exact name before following its instructions. This is a partial catalog; call skill_catalog to see every currently model-invocable skill summary. A user may invoke an eligible skill directly.',
                     '</system-reminder>',
@@ -221,14 +224,18 @@ export function apply(ctx, config) {
         if (skills.length === 0)
             return decision;
         // Every catalog size is judged: even a small catalog may hold no skill relevant to the task (for example a greeting).
-        const fullFingerprint = fingerprint(skills.map(({ name, description }) => ({ name, description })));
-        const prior = latestSelectedCatalog(agent);
+        const fullFingerprint = fingerprint(cwd, skills);
         const checked = checkedDirectories.get(agent);
+        const replaceGeneration = agent.session.surface.replaceGeneration;
         const hasNewUser = messages.some(message => message.source.kind === 'user' && textOf(message));
-        const alreadyChecked = checked?.fingerprint === fullFingerprint
-            && checked.replaceGeneration === agent.session.surface.replaceGeneration;
-        if (!hasNewUser && (alreadyChecked || (checked === undefined
-            && agent.session.surface.replaceGeneration === 0 && prior?.fullFingerprint === fullFingerprint))) {
+        const alreadyChecked = checked?.fingerprint === fullFingerprint && checked.replaceGeneration === replaceGeneration;
+        const prior = checked === undefined && replaceGeneration === 0 ? latestSelectedCatalog(agent) : undefined;
+        const matchesReplay = prior !== undefined && (prior.fullFingerprint === fullFingerprint
+            || prior.fullFingerprint === fingerprint(undefined, skills));
+        if (!hasNewUser && (alreadyChecked || matchesReplay)) {
+            // Associate old summary-only fingerprints with the first working directory seen after replay.
+            if (checked === undefined)
+                checkedDirectories.set(agent, { fingerprint: fullFingerprint, replaceGeneration });
             return replaceCatalog(decision, original);
         }
         const context = taskContext(agent, messages);
@@ -256,7 +263,7 @@ export function apply(ctx, config) {
                 current = refreshed.skills.filter(isModelInvocable);
                 if (current.length === 0)
                     throw new Error('No skills remain available');
-                currentFingerprint = fingerprint(current.map(({ name, description }) => ({ name, description })));
+                currentFingerprint = fingerprint(cwd, current);
                 currentLimit = positive(config.skillLimit.get(), 'skillLimit');
                 currentMinProbability = ratio(config.skillMinProbability.get(), 'skillMinProbability');
                 return makeRequest();
@@ -269,8 +276,9 @@ export function apply(ctx, config) {
         // The limit is only a ceiling: when no skill reaches the threshold, zero summaries are published.
         const chosen = ranked(current, outcome.response)
             .filter(({ probability }) => probability >= currentMinProbability).slice(0, currentLimit);
-        const existing = injectedSkillNames(agent);
-        const additions = chosen.filter(({ item }) => !existing.has(item.name));
+        const existing = visibleSkillDescriptions(agent);
+        // A selected skill whose description changed (for example after a directory switch) is published again.
+        const additions = chosen.filter(({ item }) => existing.get(item.name) !== item.description);
         checkedDirectories.set(agent, {
             fingerprint: currentFingerprint, replaceGeneration: agent.session.surface.replaceGeneration,
         });
@@ -279,7 +287,7 @@ export function apply(ctx, config) {
                 reason: 'No skill reached relevance probability ' + currentMinProbability }
             : { id: additions.length === 0 ? 'skill-catalog-no-new' : 'skill-catalog-published',
                 status: 'observed', at: new Date().toISOString(),
-                ...additions.length === 0 ? { reason: 'All selected skill names were already visible in session catalogs' } : {} });
+                ...additions.length === 0 ? { reason: 'All selected summaries match the latest visible session catalogs' } : {} });
         return replaceCatalog(decision, original, additions.length === 0
             ? undefined : selectedCatalog(additions, currentFingerprint, current.length, chosen.length, currentMinProbability));
     }, { prepend: true });

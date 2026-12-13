@@ -65,12 +65,14 @@ function hasAssemblyTools(assembly) {
 	return typeof assembly === "object" && assembly !== null && Array.isArray(assembly.tools);
 }
 function apply(ctx, config) {
-	const providerOwnedTools = typeof ctx.tools.resolve === "function";
+	const legacyTools = ctx.tools;
+	const providerOwnedTools = typeof legacyTools.resolve === "function" || typeof legacyTools.schemas !== "function";
+	const schemas = (agent) => legacyTools.schemas(agent);
 	ctx.effect(() => ctx.jev.registerFeature({
 		id: FEATURE,
 		name: "MCP tool selection",
 		description: "Select native MCP tool definitions for the current task without changing permissions",
-		...providerOwnedTools ? { settingsDescription: "Unavailable on this Host: tool declarations are owned by its tool executor, so definition-only selection has no public hook. Native tools and approvals remain unchanged." } : {}
+		...providerOwnedTools ? { settingsDescription: "Unavailable on this Host: tool declarations are owned by its tool executor or registry, so definition-only selection has no public hook. Native tools and approvals remain unchanged." } : {}
 	}));
 	ctx.effect(() => ctx.settings.configure({ auto: false }, ctx.fiber), "jev-mcp-selection.settings");
 	if (providerOwnedTools) return;
@@ -167,7 +169,7 @@ function apply(ctx, config) {
 	function available(agent) {
 		const state = states.get(agent);
 		if (!enabled() || !state || state.taskKey !== task(agent, claims.get(agent)?.messages ?? []).key) return [];
-		const current = new Map(ctx.tools.schemas(agent).map((tool) => [tool.name, hash(tool)]));
+		const current = new Map(schemas(agent).map((tool) => [tool.name, hash(tool)]));
 		return state.universe.filter((tool) => isMcpPublicName(tool.name) && current.get(tool.name) === hash(tool));
 	}
 	ctx.tools.register(defineTool({
@@ -267,7 +269,7 @@ function apply(ctx, config) {
 			states.set(agent, state);
 		}
 		state.universe = original.tools;
-		const registryKey = hash(ctx.tools.schemas(agent));
+		const registryKey = hash(schemas(agent));
 		const generation = directoryGeneration;
 		const version = epoch;
 		const key = hash([
@@ -276,7 +278,7 @@ function apply(ctx, config) {
 			cfg,
 			generation
 		]);
-		const fresh = () => enabled() && live(agent) && !signal.aborted && epoch === version && directoryGeneration === generation && hash(settings()) === hash(cfg) && hash(ctx.tools.schemas(agent)) === registryKey && task(agent, claims.get(agent)?.messages ?? []).key === currentTask.key;
+		const fresh = () => enabled() && live(agent) && !signal.aborted && epoch === version && directoryGeneration === generation && hash(settings()) === hash(cfg) && hash(schemas(agent)) === registryKey && task(agent, claims.get(agent)?.messages ?? []).key === currentTask.key;
 		if (state.cache?.key !== key) {
 			const request = {
 				state: { context: currentTask.context },

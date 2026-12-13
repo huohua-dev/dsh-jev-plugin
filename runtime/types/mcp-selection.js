@@ -46,14 +46,16 @@ function hasAssemblyTools(assembly) {
     return typeof assembly === 'object' && assembly !== null && Array.isArray(assembly.tools);
 }
 export function apply(ctx, config) {
-    // A Host whose tool executor owns the declarations (the step-activation API, `tools.resolve`) offers no public
-    // hook that narrows definitions without also denying execution. Stay inactive there rather than rewrite
-    // provider output: no recovery tools and no hooks are registered, so native tools are untouched.
-    const providerOwnedTools = typeof ctx.tools.resolve === 'function';
+    // A Host whose tool executor (0.2.2: `tools.resolve`) or root tool registry (0.2.3+: no `tools.schemas`) owns the
+    // declarations offers no public hook that narrows definitions without also denying execution. Stay inactive there
+    // rather than rewrite provider output: no recovery tools and no hooks are registered, so native tools are untouched.
+    const legacyTools = ctx.tools;
+    const providerOwnedTools = typeof legacyTools.resolve === 'function' || typeof legacyTools.schemas !== 'function';
+    const schemas = (agent) => legacyTools.schemas(agent);
     // The Jev page shows `settingsDescription` under the localized feature text, so the reason stays visible.
     ctx.effect(() => ctx.jev.registerFeature({ id: FEATURE, name: 'MCP tool selection',
         description: 'Select native MCP tool definitions for the current task without changing permissions',
-        ...providerOwnedTools ? { settingsDescription: 'Unavailable on this Host: tool declarations are owned by its tool executor, so definition-only selection has no public hook. Native tools and approvals remain unchanged.' } : {} }));
+        ...providerOwnedTools ? { settingsDescription: 'Unavailable on this Host: tool declarations are owned by its tool executor or registry, so definition-only selection has no public hook. Native tools and approvals remain unchanged.' } : {} }));
     ctx.effect(() => ctx.settings.configure({ auto: false }, ctx.fiber), 'jev-mcp-selection.settings');
     if (providerOwnedTools)
         return;
@@ -133,7 +135,7 @@ export function apply(ctx, config) {
             return [];
         // Never discover/load a definition excluded by another assembly policy. Also
         // intersect with CURRENT scoped visibility so old snapshots cannot undo deny.
-        const current = new Map(ctx.tools.schemas(agent).map(tool => [tool.name, hash(tool)]));
+        const current = new Map(schemas(agent).map(tool => [tool.name, hash(tool)]));
         return state.universe.filter(tool => isMcpPublicName(tool.name) && current.get(tool.name) === hash(tool));
     }
     ctx.tools.register(defineTool({
@@ -201,13 +203,13 @@ export function apply(ctx, config) {
             states.set(agent, state);
         }
         state.universe = original.tools;
-        const registryKey = hash(ctx.tools.schemas(agent));
+        const registryKey = hash(schemas(agent));
         const generation = directoryGeneration;
         const version = epoch;
         const key = hash([currentTask.key, original.tools, cfg, generation]);
         const fresh = () => enabled() && live(agent) && !signal.aborted && epoch === version
             && directoryGeneration === generation && hash(settings()) === hash(cfg)
-            && hash(ctx.tools.schemas(agent)) === registryKey
+            && hash(schemas(agent)) === registryKey
             && task(agent, claims.get(agent)?.messages ?? []).key === currentTask.key;
         if (state.cache?.key !== key) {
             // Each question carries its own tool so the score cannot drift from a positional index.

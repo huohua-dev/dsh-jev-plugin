@@ -3,6 +3,41 @@ import { randomUUID } from 'node:crypto';
 import { LlmAdapter, LlmError, attributionHeaders } from '@deepseek-ai/dsh-llm';
 import { DecisionResponseError, isJson, knownUsage, parseProtocolResponse, protocolBody, validateRequest } from "./wire.js";
 export const JEV_PROVIDER = 'jev-system-one';
+/** Jev-specific failure codes are not built-in LLM codes; DSH 0.2.2+ carries them through `fromFailure`. */
+function jevFailure(message, code, facts = {}, cause) {
+    return LlmError.fromFailure({ message, code, ...facts }, cause === undefined ? undefined : { cause });
+}
+const MAX_RESPONSE_BYTES = 2_000_000;
+/** Read at most 2 MB of the decompressed response body and decode it as UTF-8. */
+async function readResponseBody(response, signal) {
+    const reader = response.body?.getReader();
+    if (reader === undefined)
+        return '';
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    let text = '';
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done)
+                return text + decoder.decode();
+            bytes += value.byteLength;
+            if (bytes > MAX_RESPONSE_BYTES) {
+                void reader.cancel().catch(() => { });
+                throw new LlmError('Jev response exceeds 2 MB', 'INVALID_RESPONSE');
+            }
+            text += decoder.decode(value, { stream: true });
+        }
+    }
+    catch (error) {
+        if (error instanceof LlmError)
+            throw error;
+        throw jevFailure('Decision response could not be read', signal?.aborted ? 'ABORTED' : 'NETWORK', {}, error);
+    }
+    finally {
+        reader.releaseLock();
+    }
+}
 /** The adapter never advertises a chat model and rejects calls lacking a service-issued nonce. */
 export class JevAdapter extends LlmAdapter {
     pending = new Map();
@@ -29,7 +64,7 @@ export class JevAdapter extends LlmAdapter {
             if (options.signal?.aborted)
                 throw new LlmError('Decision request was cancelled or timed out', 'ABORTED');
             if (call.canStart?.() === false)
-                throw new LlmError('Decision feature was disabled before dispatch', 'FEATURE_DISABLED');
+                throw jevFailure('Decision feature was disabled before dispatch', 'FEATURE_DISABLED');
             const part = { state: request.state, questions: request.questions.slice(offset, offset + limit) };
             const exchange = { id: randomUUID(), questionIds: part.questions.map(question => question.id),
                 requestBody: protocolBody(connection.connectionId, connection.model, part), startedAt: new Date().toISOString(), status: 'pending' };
@@ -39,7 +74,7 @@ export class JevAdapter extends LlmAdapter {
                 if (options.signal?.aborted)
                     throw new LlmError('Decision request was cancelled or timed out', 'ABORTED');
                 if (call.canStart?.() === false)
-                    throw new LlmError('Decision feature was disabled before dispatch', 'FEATURE_DISABLED');
+                    throw jevFailure('Decision feature was disabled before dispatch', 'FEATURE_DISABLED');
                 exchange.dispatchedAt = new Date().toISOString();
                 await this.exchange(exchange, part, connection, options.signal);
                 exchange.status = 'succeeded';
@@ -66,7 +101,7 @@ export class JevAdapter extends LlmAdapter {
             await call.record?.(call.records);
         }
         catch (error) {
-            throw new LlmError('Decision network record could not be saved', 'LOG_WRITE_FAILED', { cause: error });
+            throw jevFailure('Decision network record could not be saved', 'LOG_WRITE_FAILED', {}, error);
         }
     }
     async exchange(exchange, part, connection, signal) {
@@ -84,17 +119,13 @@ export class JevAdapter extends LlmAdapter {
         }).catch(error => {
             if (signal?.aborted)
                 throw new LlmError('Jev request was cancelled or timed out', 'ABORTED');
-            throw new LlmError('Jev service could not be reached', 'NETWORK', { cause: error });
+            throw jevFailure('Jev service could not be reached', 'NETWORK', {}, error);
         });
         exchange.httpStatus = response.status;
         const requestId = response.headers.get('x-request-id');
         if (requestId !== null)
             exchange.requestId = requestId;
-        const raw = await response.text().catch(error => {
-            throw new LlmError('Decision response could not be read', signal?.aborted ? 'ABORTED' : 'NETWORK', { cause: error });
-        });
-        if (raw.length > 2_000_000)
-            throw new LlmError('Jev response exceeds 2 MB', 'INVALID_RESPONSE');
+        const raw = await readResponseBody(response, signal);
         exchange.rawResponseText = raw;
         try {
             const parsed = JSON.parse(raw);
@@ -115,13 +146,13 @@ export class JevAdapter extends LlmAdapter {
                 : response.status === 402 ? 'PAYMENT_REQUIRED'
                     : response.status === 429 ? 'RATE_LIMIT'
                         : response.status >= 500 ? 'SERVER' : 'BAD_REQUEST';
-            throw new LlmError(`Jev service returned HTTP ${response.status}`, code, { status: response.status });
+            throw jevFailure(`Jev service returned HTTP ${response.status}`, code, { status: response.status });
         }
         try {
             parseProtocolResponse(exchange.rawResponse, part, connection.connectionId);
         }
         catch (error) {
-            throw new LlmError('Decision answer failed complete type validation', error instanceof DecisionResponseError ? error.code : 'INVALID_RESPONSE');
+            throw jevFailure('Decision answer failed complete type validation', error instanceof DecisionResponseError ? error.code : 'INVALID_RESPONSE');
         }
     }
     envelope(options) {

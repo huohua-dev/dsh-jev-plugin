@@ -77,6 +77,11 @@ export async function apply(ctx, config) {
     const generated = new Map();
     const liveEpochs = new Set();
     const receivedAttempts = new Set();
+    // v0.2.2-rc.3/subagent-initial-task-source: a fresh in-process child receives its delegated task as an
+    // `agent-message` from its parent instead of a `user` message. That task is not a shared finding, so one
+    // parent message inserted into a freshly created delegated Session before its first admission is skipped.
+    // Cold resumes announce `resume` and are not marked, so a parent message that wakes a child is still observed.
+    const awaitingTask = new Map();
     let disposing = false;
     ctx.effect(() => ctx.jev.registerFeature({ id: FEATURE, name: 'Shared finding corrections',
         description: 'Compare already shared reports and messages; correct actual recipients and ask the root to verify unresolved conflicts.' }));
@@ -112,7 +117,13 @@ export async function apply(ctx, config) {
             liveEpochs.add(info.id);
     });
     ctx.on('subagent/end', info => { abortTarget(info.id); });
-    ctx.on('agent/disposed', ({ agent }) => { abortTarget(agent.id); rootDeaths.get(agent.id)?.abort(); });
+    ctx.on('agent/created', ({ agent, source }) => {
+        const header = agent.session.header;
+        if (source === 'startup' && header.origin === 'subagent' && header.parentSession !== undefined)
+            awaitingTask.set(agent.id, header.parentSession);
+    });
+    ctx.on('agent/inbox/claimed', ({ agent }) => { awaitingTask.delete(agent.id); });
+    ctx.on('agent/disposed', ({ agent }) => { awaitingTask.delete(agent.id); abortTarget(agent.id); rootDeaths.get(agent.id)?.abort(); });
     async function receipt(relation, delivery) {
         if (relation.operationId === undefined)
             return;
@@ -303,6 +314,10 @@ export async function apply(ctx, config) {
         }
     }
     ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+        if (message.source.kind === 'agent-message' && awaitingTask.get(agent.id) === message.source.senderSessionId) {
+            awaitingTask.delete(agent.id);
+            return;
+        }
         if (disposing || !isShared(message))
             return;
         const source = message.source;
@@ -368,13 +383,16 @@ export async function apply(ctx, config) {
         });
     });
     ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
-        const originalMessages = [...messages.filter(message => observed.has(message.id)), ...reports.get(agent.id) ?? []];
+        const toolReports = reports.get(agent.id) ?? [];
+        const originalMessages = [...messages.filter(message => observed.has(message.id)), ...toolReports];
+        const withheld = new Set();
         reports.delete(agent.id);
         for (const message of originalMessages) {
             const root = observed.get(message.id)?.root;
             const abort = () => { if (root === agent)
                 judgments.get(root.id)?.abort(); };
             signal.addEventListener('abort', abort, { once: true });
+            let settled = true;
             try {
                 if (signal.aborted) {
                     abort();
@@ -382,19 +400,14 @@ export async function apply(ctx, config) {
                 }
                 const work = incoming.get(message.id);
                 if (work !== undefined) {
-                    const settled = await new Promise(resolve => {
+                    settled = await new Promise(resolve => {
                         const stop = () => { signal.removeEventListener('abort', stop); resolve(false); };
                         signal.addEventListener('abort', stop, { once: true });
                         void work.then(() => { signal.removeEventListener('abort', stop); resolve(true); }, () => { signal.removeEventListener('abort', stop); resolve(false); });
                         if (signal.aborted)
                             stop();
                     });
-                    if (!settled)
-                        return { kind: 'reject' };
                 }
-            }
-            catch {
-                return { kind: 'reject' };
             }
             finally {
                 signal.removeEventListener('abort', abort);
@@ -402,14 +415,23 @@ export async function apply(ctx, config) {
             if (signal.aborted)
                 return { kind: 'reject' };
             const finding = store.findings().find(candidate => candidate.messageIds.includes(message.id));
-            if (finding !== undefined && store.relations().some(relation => relation.state !== 'resolved' && (relation.olderId === finding.id || relation.newerId === finding.id)))
-                return { kind: 'reject' };
+            const unresolved = finding !== undefined && store.relations().some(relation => relation.state !== 'resolved' && (relation.olderId === finding.id || relation.newerId === finding.id));
+            if (!settled || unresolved) {
+                // Tool reports are already in the Session and cannot be withheld from just this step.
+                if (toolReports.includes(message))
+                    return { kind: 'reject' };
+                withheld.add(message.id);
+            }
         }
+        if (withheld.size > 0 && messages.every(message => withheld.has(message.id)))
+            return { kind: 'reject' };
         const decision = await next();
         if (decision.kind === 'reject')
             return decision;
         const notices = [];
         for (const message of originalMessages) {
+            if (withheld.has(message.id))
+                continue;
             const finding = store.findings().find(candidate => candidate.messageIds.includes(message.id));
             if (finding?.supersededBy === undefined)
                 continue;
@@ -427,7 +449,7 @@ export async function apply(ctx, config) {
             generated.set(notice.id, { relationId, recipientId: agent.id, findingId: replacement.id });
             notices.push(notice);
         }
-        return { ...decision, messages: [...decision.messages, ...notices] };
+        return { ...decision, messages: [...decision.messages.filter(message => !withheld.has(message.id)), ...notices] };
     });
     // A produced stream chunk confirms a model attempt ran after durable input admission.
     ctx.on('agent/assistant-stream', ({ agent, frame }) => {
