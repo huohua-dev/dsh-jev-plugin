@@ -24,6 +24,6 @@ The [2026-11-12 selective upstream merge review](docs/reviews/2026-11-12-upstrea
 
 Version 0.1.2 restores MCP tool selection on DSH 0.3 through Agent-scoped tool restrictions, applied from the next model step, and keeps skill selection in force after context compaction; it is also validated on the official DSH 0.3.0-rc.2. See the [2026-12-15 report](docs/testing/2026-12-15-jev-selection-0.3/README.md).
 
-Version 0.1.1 declares `engines.dsh: ^0.3.0-rc.1` and passes typecheck, build, 490 tests and the official DSH 0.3.0-rc.1 Host + Web compatibility smoke; MCP selection remains unavailable on 0.3. See the [0.3.0-rc.1 upgrade report](docs/testing/2026-12-13-harness-0.3.0-rc.1/README.md) and the [2026-12-13 selective upstream merge review](docs/reviews/2026-12-13-upstream-selective-merge.md).
+Version 0.1.1 declares `engines.dsh: ^0.3.0-rc.1` and passes typecheck, build, 490 tests and the official DSH 0.3.0-rc.1 Host + Web compatibility smoke. See the [0.3.0-rc.1 upgrade report](docs/testing/2026-12-13-harness-0.3.0-rc.1/README.md) and the [2026-12-13 selective upstream merge review](docs/reviews/2026-12-13-upstream-selective-merge.md).
 
 An earlier revision fixed DSH 0.2.2-rc.2 activation via public runtime-root queries, ships the README images, and passes strict Host/Web checks on rc.2 and retained 0.2.1-rc.2. MCP selection remains unavailable on 0.2.2. See the [rc.2 report](docs/testing/2026-11-12-harness-0.2.2-rc.2/README.md); this is not deployed to the user profile.

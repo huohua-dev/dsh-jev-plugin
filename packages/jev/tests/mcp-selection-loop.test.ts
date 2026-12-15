@@ -50,7 +50,7 @@ class Model extends LlmAdapter {
     yield* reply
   }
 }
-/** Supplies only the public language contract needed by the real PTC/both presenter. */
+/** Supplies only the public language contract needed by the real PTC root registry. */
 class UnusedPtcRuntime extends PtcRuntime {
   readonly language = 'typescript'
   readonly isolation = 'test'

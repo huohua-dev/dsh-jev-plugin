@@ -2,7 +2,7 @@
 
 > **版本 0.1.2（2026-12-15）：**MCP 工具筛选在 DSH 0.3 上重新可用：新请求的判断在后台进行，从下一次模型步骤起通过 Agent 作用域的工具限制收窄主代理的 MCP 定义，被省略的工具可用 `mcp_catalog` 与 `mcp_load` 补回。技能选择在上下文压缩后不再让宿主的完整技能目录重新出现。上游自 2026-12-13 审查后没有新提交。已在官方 DSH 0.3.0-rc.2 上验证，详见[报告](docs/testing/2026-12-15-jev-selection-0.3/README.md)。
 
-> **DSH 0.3.0-rc.1（版本 0.1.1）：**安装包现声明 `engines.dsh: ^0.3.0-rc.1`，按 DSH 0.3.0-rc.1、Cordis 4.2 与 React 19 构建，不再安装到 0.2.x 宿主。类型检查、构建、490 项测试与官方 0.3.0-rc.1 Host + Web 兼容冒烟均通过；MCP 筛选在 0.3 上仍不可用。详见[适配报告](docs/testing/2026-12-13-harness-0.3.0-rc.1/README.md)。2026-12-13 从上游较新的 20 个提交中选择性合入 13 个，取舍见[评审记录](docs/reviews/2026-12-13-upstream-selective-merge.md)。
+> **DSH 0.3.0-rc.1（版本 0.1.1）：**安装包现声明 `engines.dsh: ^0.3.0-rc.1`，按 DSH 0.3.0-rc.1、Cordis 4.2 与 React 19 构建，不再安装到 0.2.x 宿主。类型检查、构建、490 项测试与官方 0.3.0-rc.1 Host + Web 兼容冒烟均通过。详见[适配报告](docs/testing/2026-12-13-harness-0.3.0-rc.1/README.md)。2026-12-13 从上游较新的 20 个提交中选择性合入 13 个，取舍见[评审记录](docs/reviews/2026-12-13-upstream-selective-merge.md)。
 
 > **安全修复已合入 main：**本 fork 保留 DSH 0.2.1-rc.2 基线和原有 MCP 筛选，修复已知依赖漏洞，回移阶段参数脱敏、当前目录与 PTC 审批修复；暂缓新版宿主升级。全量上游审查由标签 `archive/upstream-review-20261106` 保留。详见[安全报告](docs/reviews/2026-11-06-preserve-mcp-security.md)。2026-11-12 从上游较新的 19 个提交中选择性合入 5 个，取舍依据见[评审记录](docs/reviews/2026-11-12-upstream-selective-merge.md)。下方安装地址指向历史上游版本，不是本 fork。
 
