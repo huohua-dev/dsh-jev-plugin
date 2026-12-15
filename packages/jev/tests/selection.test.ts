@@ -649,7 +649,50 @@ describe('selection hooks through host plugin paths', () => {
     const refreshed = afterReplacement.kind === 'enter'
       ? afterReplacement.messages.find(message => message.source.kind === 'jev-skill-catalog') : undefined
     expect(refreshed?.source.kind === 'jev-skill-catalog' && refreshed.source.entries.map(entry => entry.name)).toEqual(['beta'])
+    // The unchanged task and catalog restore the adopted selection without another judgment.
+    expect(requests).toHaveLength(1)
+  })
+
+  it('restores the adopted selection after compaction instead of the complete host catalog', async () => {
+    const { ctx, agent, requests, receipts, enabled } = await fixture({ skillLimit: 2, fileCandidates: 40, fileLimit: 12 })
+    filler(ctx)
+    registerSkills(ctx, ['alpha', 'beta'])
+    const first = await step(ctx, agent, [user('Use alpha and beta')])
+    expect(catalogOf(first)?.source.kind === 'jev-skill-catalog' && catalogOf(first)?.source.entries.map(entry => entry.name))
+      .toEqual(['alpha', 'beta'])
+    expect(requests).toHaveLength(1)
+    // Compaction folds the direct request and the published selection into one checkpoint summary.
+    const nodes = agent.session.surface.nodes
+    agent.session.append('user/message', createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId: 'compaction-1' } as never,
+      content: [{ type: 'text', text: 'Checkpoint: the user asked to use alpha and beta; work is in progress.' }],
+    }), { surfaceOp: { op: 'replace', startSeq: nodes[0]!, endSeq: nodes.at(-1)! }, sourceEventSeqs: [...nodes] })
+    const hasHostCatalog = (decision: PreStepDecision) =>
+      decision.kind === 'enter' && decision.messages.some(message => message.source.kind === 'skill-catalog')
+    const afterCompaction = await step(ctx, agent)
+    expect(hasHostCatalog(afterCompaction)).toBe(false)
+    const restored = catalogOf(afterCompaction)
+    expect(restored?.source.kind === 'jev-skill-catalog' && restored.source.entries.map(entry => entry.name)).toEqual(['alpha', 'beta'])
+    const text = restored?.content[0]?.type === 'text' ? restored.content[0].text : ''
+    expect(text).toContain('- alpha: alpha summary (relevance probability 0.9)')
+    expect(requests).toHaveLength(1)
+    expect(receipts).toHaveLength(1)
+    // Later ordinary steps keep the restored selection.
+    expect(hasHostCatalog(await step(ctx, agent))).toBe(false)
+    expect(requests).toHaveLength(1)
+    // Without an adopted selection (disabled, or a Host restart), the checkpoint stands in for the compacted request.
+    enabled['skill-selection'] = false
+    expect(hasHostCatalog(await step(ctx, agent))).toBe(true)
+    const compactedAgain = agent.session.surface.nodes
+    agent.session.append('user/message', createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId: 'compaction-2' } as never,
+      content: [{ type: 'text', text: 'Checkpoint: the user asked to use beta.' }],
+    }), { surfaceOp: { op: 'replace', startSeq: compactedAgain[0]!, endSeq: compactedAgain.at(-1)! }, sourceEventSeqs: [...compactedAgain] })
+    enabled['skill-selection'] = true
+    const judged = await step(ctx, agent)
+    expect(hasHostCatalog(judged)).toBe(false)
     expect(requests).toHaveLength(2)
+    expect(requests[1]?.state).toEqual({ context: [{ role: 'compaction-summary', text: 'Checkpoint: the user asked to use beta.' }] })
   })
 
   it('rebuilds visible-summary deduplication for legacy replayed Sessions and isolates a fresh Session', async () => {
