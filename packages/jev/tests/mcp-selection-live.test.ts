@@ -4,16 +4,16 @@
  * fixed set of synthetic definitions and no MCP server is started. The key is read only from the environment and
  * is never printed or written.
  *
- * The measurement needs a Host whose tool service still lists declarations (`ctx.tools.schemas`). DSH 0.2.3-alpha.2
- * removed it with root tool registries (tool-registry-roots), so the feature is inactive and this file skips on DSH 0.3;
- * mcp-selection.test.ts and mcp-selection-loop.test.ts assert that inactive behavior offline.
+ * On DSH 0.3 the selection runs in the background from `agent/pre-step` and narrows the idle Agent's tool list through an
+ * Agent-scoped restriction once the judgment settles; the measurement reads that list from `ctx.tools.getAll(agent)`.
+ * mcp-selection.test.ts and mcp-selection-loop.test.ts cover the same behavior offline.
  *
  *   JEV_LIVE=1 JEV_API_KEY=… node node_modules/vitest/vitest.mjs run packages/jev/tests/mcp-selection-live.test.ts
  */
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
@@ -21,15 +21,14 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import Subagents from '@deepseek-ai/dsh-subagent'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import JevService from '../src/index.ts'
 import * as mcpSelection from '../src/mcp-selection.ts'
 
 const live = process.env.JEV_LIVE === '1' && Boolean(process.env.JEV_API_KEY)
-/** Whether the installed Host can activate the feature at all (see the file comment). */
-const listsDeclarations = typeof (ToolRuntime.prototype as unknown as { schemas?: unknown }).schemas === 'function'
 const BASE_URL = process.env.JEV_BASE_URL ?? 'https://api.typesafe.ai/v1/systemone'
 const MODEL = process.env.JEV_MODEL ?? 'jev-1.13.0'
 
@@ -103,10 +102,11 @@ async function fixture(options: { toolLimit: number; minProbability: number; wai
   const dir = await mkdtemp(join(tmpdir(), 'jev-mcp-live-'))
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   const ctx = new Context()
-  await mountAgentLoopTestDependencies(ctx)
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
   await ctx.plugin(Storage)
   await ctx.plugin(UserQuestions)
   const harness = await mountAgentLoopTestHarness(ctx)
+  await ctx.plugin(Subagents)
   const backend = new JsonStorageBackend(join(dir, 'storage'))
   const unregister = ctx.storage.backend.register('json', backend)
   const facility = new DomainFacility(ctx, { backend: 'json' })
@@ -126,21 +126,27 @@ async function fixture(options: { toolLimit: number; minProbability: number; wai
   return { ctx, harness }
 }
 
-describe.skipIf(!live || !listsDeclarations)('native MCP selection against the real Jev endpoint (opt-in)', () => {
+describe.skipIf(!live)('native MCP selection against the real Jev endpoint (opt-in)', () => {
   it('measures latency, score separation and selection quality on a mixed multi-server catalog', async () => {
     const { ctx, harness } = await fixture({ toolLimit: 12, minProbability: 0.5, waitMs: 60_000 })
     const rows: string[] = []
     for (const task of TASKS) {
       const agent = await harness.create(SessionId(`live-${task.id}`))
       const message = user(task.prompt)
-      agentEvents(ctx, agent).emit('agent/inbox/claimed', { message, turn: 1 })
       const started = Date.now()
-      const assembly = await ctx.systemPrompt.assemble({ scope: agent, agent, signal: new AbortController().signal })
+      await agentEvents(ctx, agent).waterfall('agent/pre-step', {
+        messages: [message], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'live', model: 'live' },
+      }, () => Promise.resolve({ kind: 'enter' as const, messages: [message] }))
+      // The idle Agent receives the selection as soon as the judgment and its receipt settle.
+      const detail = await vi.waitFor(async () => {
+        const records = await ctx.jev.listRecords({ sessionId: agent.session.id, limit: 5 })
+        const record = records.items[0] ? await ctx.jev.getRecord(records.items[0].id) : null
+        expect(record !== null && (record.status !== 'succeeded' || record.receipts.length > 0) && record.status !== 'pending').toBe(true)
+        return record
+      }, { timeout: 120_000, interval: 50 })
       const elapsed = Date.now() - started
-      const shown = assembly.tools.map(tool => tool.name).filter(mcpSelection.isMcpPublicName)
+      const shown = ctx.tools.getAll(agent).map(tool => tool.name).filter(mcpSelection.isMcpPublicName)
       const servers = [...new Set(shown.map(serverOf))].sort()
-      const records = await ctx.jev.listRecords({ sessionId: agent.session.id, limit: 5 })
-      const detail = records.items[0] ? await ctx.jev.getRecord(records.items[0].id) : null
       const answers = detail?.attemptRecords[0]?.response?.answers ?? []
       const scores = answers.map(answer => (answer.kind === 'noul' ? answer.probability : NaN))
       const ranked = [...scores].sort((a, b) => b - a)

@@ -34,9 +34,9 @@ export type JevLocaleKey =
 export const en: Record<JevLocaleKey, string> = {
   sharedFindingsName: 'Shared finding corrections', sharedFindingsDescription: 'Compare already shared reports and messages, correct actual recipients, and ask the root to verify conflicts.',
   stageNavigationName: 'Stage navigation', stageNavigationDescription: 'Manually classify complete recorded steps in a Session and browse adjacent purpose stages.',
-  mcpSelectionName: 'MCP auto-selection', mcpSelectionDescription: 'Select native MCP tool definitions for the current task. PTC and both modes retains the Host’s original tools; no service installation, connection, or permission changes.',
+  mcpSelectionName: 'MCP auto-selection', mcpSelectionDescription: 'Select native MCP tool definitions for the main agent’s current task, from the next model step after each new request. PTC sessions and subagents keep the Host’s original tools; no service installation, connection, or permission changes.',
   mcpSelectionSettings: 'MCP auto-selection settings',
-  mcpSelectionHint: 'Filters only native MCP tool definitions. PTC and both modes keeps the Host’s original tools. This does not install or connect services or change permissions. Saving settings does not enable the feature.',
+  mcpSelectionHint: 'Filters only the main agent’s native MCP tool definitions. Each new request is judged in the background; the result applies from the next model step, while the first step keeps the previous list (every MCP tool in a new session). Omitted tools stay available through mcp_catalog and mcp_load. PTC sessions and subagents keep the Host’s original tools. This does not install or connect services or change permissions. Saving settings does not enable the feature.',
   mcpSelectionBudgetHint: 'The automatic budget is not a total tool limit: pinned tools and tools loaded through mcp_load may exceed it. A budget of 0 selects no tools automatically.',
   mcpToolLimit: 'Automatic tool budget (0–1,000)', mcpMinProbability: 'Minimum selection probability (0–1)',
   mcpAllowZero: 'Allow zero automatic selections', mcpAllowZeroHint: 'When off, select at least one available candidate even below the probability threshold. Requires an automatic budget of at least 1.',
@@ -82,9 +82,9 @@ saveConnection: 'Save connection', saveFirst: 'Save the connection before changi
 export const zh: Record<JevLocaleKey, string> = {
   sharedFindingsName: '共享发现纠正', sharedFindingsDescription: '比较已共享报告和消息，纠正实际接收者，并将冲突交给主代理核实。',
   stageNavigationName: '阶段导航', stageNavigationDescription: '手动分类会话中的完整步骤，并按轮次浏览连续目的阶段',
-  mcpSelectionName: 'MCP 自动选择', mcpSelectionDescription: '为当前任务筛选 native MCP 工具定义。PTC 模式保留宿主原工具；不安装或连接服务，不修改权限。',
+  mcpSelectionName: 'MCP 自动选择', mcpSelectionDescription: '为主代理当前任务筛选 native MCP 工具定义，每个新请求从下一次模型步骤起生效。PTC 会话与子代理保留宿主原工具；不安装或连接服务，不修改权限。',
   mcpSelectionSettings: 'MCP 自动选择设置',
-  mcpSelectionHint: '仅筛选 native MCP 工具定义，PTC 模式保留宿主原工具。不安装或连接服务，不修改权限。保存设置不会启用此功能。',
+  mcpSelectionHint: '仅筛选主代理的 native MCP 工具定义。每个新请求在后台判断，结果从下一次模型步骤起生效；第一步沿用上一次的列表（新会话为全部 MCP 工具）。被省略的工具可通过 mcp_catalog 与 mcp_load 补回。PTC 会话与子代理保留宿主原工具。不安装或连接服务，不修改权限。保存设置不会启用此功能。',
   mcpSelectionBudgetHint: '自动预算并非工具总数上限：固定保留的工具与通过 mcp_load 补载的工具可超过预算。预算为 0 时不自动选择工具。',
   mcpToolLimit: '自动工具预算（0–1,000）', mcpMinProbability: '最低选择概率（0–1）',
   mcpAllowZero: '允许自动选择零个工具', mcpAllowZeroHint: '关闭时，即使未达到概率门槛，也至少选择一个可用候选工具；自动预算必须至少为 1。',

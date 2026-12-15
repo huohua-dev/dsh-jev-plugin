@@ -7,12 +7,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import { createUserMessage, LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import { PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import Subagents from '@deepseek-ai/dsh-subagent'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
@@ -39,9 +39,12 @@ const call = (id: string, name: string, args: object = {}): StreamChunk[] => [
 ]
 class Model extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
+  /** Optional wait before answering a request index, so a test can order the background judgment against a step. */
+  readonly gates = new Map<number, () => Promise<void>>()
   constructor(private readonly script: StreamChunk[][]) { super() }
   async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(request)
+    await this.gates.get(this.requests.length - 1)?.()
     const reply = this.script.shift()
     if (!reply) throw new Error('MCP integration model script exhausted')
     yield* reply
@@ -108,12 +111,13 @@ async function fixture(script: StreamChunk[][], options: {
   if (!address || typeof address === 'string') throw new Error('Fixture requires a loopback TCP port')
   const ctx = new Context()
   cleanups.push(async () => { await ctx.fiber.dispose() })
-  await mountAgentLoopTestDependencies(ctx, { tools: { mode: options.mode ?? 'native' } })
+  // The directory owner lets the subagent tree answer `rootOf`, which identifies live roots since DSH 0.2.2-rc.2.
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true, tools: { mode: options.mode ?? 'native' } })
   if (options.mode && options.mode !== 'native') await ctx.plugin(UnusedPtcRuntime)
-  await ctx.plugin(LocalFileSystem, { cwd: dir })
   await ctx.plugin(Storage)
   await ctx.plugin(UserQuestions)
   await ctx.plugin(AgentLoop, {})
+  await ctx.plugin(Subagents)
   const backend = new JsonStorageBackend(join(dir, 'storage'))
   const unregister = ctx.storage.backend.register('json', backend)
   const facility = new DomainFacility(ctx, { backend: 'json' })
@@ -161,44 +165,105 @@ async function fixture(script: StreamChunk[][], options: {
   return {
     ctx, agent, model, requests, duringHttp, executions, errors, asks,
     records: () => ctx.jev.listRecords({ sessionId: agent.session.id, limit: 100 }),
+    /** Hold a model request until the background judgment has settled with the given receipt count. */
+    gate: (index: number, receipts = 1) => model.gates.set(index, () => vi.waitFor(async () => {
+      const items = (await ctx.jev.listRecords({ sessionId: agent.session.id, limit: 100 })).items
+      const details = await Promise.all(items.map(item => ctx.jev.getRecord(item.id)))
+      expect(details.reduce((sum, record) => sum + (record?.receipts.length ?? 0), 0)).toBeGreaterThanOrEqual(receipts)
+    }, { timeout: 5000, interval: 10 }).then(() => {})),
     headers: () => agent.session.snapshotEvents().filter(event => event.type === 'request/header'),
     run: async (prompt: string) => { agent.followup(user(prompt)); await agent.whenIdle() },
   }
 }
 
+const developerTools = (h: { agent: { session: { snapshotEvents(): readonly { type: string; data: unknown }[] } } }) =>
+  h.agent.session.snapshotEvents().filter(event => event.type === 'developer/message')
+    .map(event => (event.data as { message: { content: { type: string; toolName: string }[] } }).message.content
+      .map(block => `${block.type === 'tool-addition' ? '+' : '-'}${block.toolName}`).sort())
+const notices = (h: { agent: { session: { deriveMessages(): readonly { role: string; source: { kind: string } }[] } } }) =>
+  h.agent.session.deriveMessages().filter(message => message.role === 'user' && message.source.kind === 'jev-mcp-selection')
+const HELPERS = ['mcp_catalog', 'mcp_load']
+
 describe('native MCP selection through the published AgentLoop (offline)', () => {
-  // DSH 0.2.3-alpha.2 made tool executors root tool registries (tool-registry-roots): `ctx.tools.schemas()` is gone and
-  // declarations are attached after the `system-prompt/assemble` waterfall, so no public hook narrows definitions
-  // without also denying execution. Enabled or not, the feature stays inactive on DSH 0.3: every request carries the
-  // Host's own definitions, the recovery tools do not exist, and no judgment is paid for, whatever the endpoint does.
-  it.each([undefined, 'http', 'malformed'] as const)('keeps every native definition and sends no judgment on DSH 0.3 (endpoint fault: %s)', async fault => {
+  // DSH 0.2.3-alpha.2 made tool executors root tool registries (tool-registry-roots): each step declares the entries
+  // `ctx.tools.getAll(agent)` returns when it is captured, before any async hook runs. The judgment therefore runs in
+  // the background and its Agent-scoped restriction applies from the next captured step.
+  it('narrows from the next step, recovers an omission on request, and records actual Session evidence', async () => {
     const h = await fixture([
+      call('first', 'probe'),
       call('catalog', 'mcp_catalog', { query: 'fetch' }),
-      call('original', OMITTED),
-      text('Original tool still works after the recovery tool was refused.'),
-    ], { enabled: true, ...fault === undefined ? {} : { fault } })
-    const prompt = user('Find the document and fetch its complete body: first-turn-sentinel.')
+      call('load', 'mcp_load', { names: [OMITTED] }),
+      call('recovered-tool', OMITTED),
+      text('Recovered definition executed through the original tool pipeline.'),
+      text('Second request answered with the previous list.'),
+    ], { enabled: true })
+    h.gate(0)
+    const promptText = 'Find the document and fetch its complete body: first-turn-sentinel.'
+    const prompt = user(promptText)
     h.agent.followup(prompt)
     await h.agent.whenIdle()
     expect(h.errors).toEqual([])
     expect(h.asks).toEqual([])
-    expect(await h.ctx.jev.listFeatures()).toEqual([expect.objectContaining({
-      id: 'mcp-selection', enabled: true, settingsDescription: expect.stringMatching(/^Unavailable on this Host/),
-    })])
-    expect(h.requests).toHaveLength(0)
-    expect((await h.records()).items).toEqual([])
-    expect(h.model.requests).toHaveLength(3)
-    for (const request of h.model.requests) expect(names(request.tools)).toEqual([...MCP_NAMES, 'probe'].sort())
-    const results = h.agent.session.snapshotEvents().filter(event => event.type === 'tool/result')
-    expect(results).toHaveLength(2)
-    expect(results[0]!.data.message.isError).toBe(true)
-    expect(JSON.stringify(results[0]!.data.message)).toContain('unknown tool')
-    expect(results[1]!.data.message.isError).toBe(false)
-    expect(h.executions).toEqual([OMITTED])
-    expect(h.headers()).toHaveLength(1)
-    expect(h.headers()[0]!.data.header.tools).toEqual(h.model.requests[0]!.tools)
+    expect(h.requests).toHaveLength(1)
+    expect(h.requests[0]!.state.context).toEqual([{ role: 'user', text: promptText }])
+    // One question per eligible definition, each carrying its own name and description.
+    const rated = Object.values(h.requests[0]!.questions).map(question => /Tool: (\S+)\. Description:/.exec(question.instructions)?.[1])
+    expect(rated).toEqual([...MCP_NAMES].sort())
+    expect(JSON.stringify(h.requests[0]!.state)).not.toContain(SELECTED) // tool text is never duplicated into shared state
+    expect(h.model.requests).toHaveLength(5)
+    const schemas = h.model.requests.map(request => names(request.tools))
+    // The step that started the judgment keeps its captured list.
+    expect(schemas[0]).toEqual([...MCP_NAMES, 'probe'].sort())
+    expect(schemas.slice(1, 3)).toEqual(Array.from({ length: 2 }, () => [SELECTED, ...HELPERS, 'probe']))
+    expect(schemas.slice(3)).toEqual(Array.from({ length: 2 }, () => [OMITTED, SELECTED, ...HELPERS, 'probe']))
+    expect(h.executions).toEqual(['probe', OMITTED]) // catalog/load never execute or connect an MCP service
+    expect(JSON.stringify(h.model.requests[2]!.messages)).toContain(OMITTED)
+    expect(JSON.stringify(h.model.requests[3]!.messages)).toContain('from the next model step')
     expect(h.agent.session.deriveMessages().filter(message => message.id === prompt.id)).toHaveLength(1)
-    expect(h.agent.session.deriveMessages().some(message => message.role === 'user' && message.source.kind === 'jev-mcp-selection')).toBe(false)
+    expect(notices(h)).toHaveLength(2) // the first narrowed list and the changed explicit-load list, not every step
+    // The Host records each declaration change in the request header and as tool-registry developer messages.
+    const headers = h.headers()
+    expect(headers).toHaveLength(3)
+    expect(headers.map(header => names(header.data.header.tools))).toEqual([schemas[0], schemas[1], schemas[3]])
+    expect(developerTools(h)).toEqual([
+      ['+mcp_catalog', '+mcp_load', `-${OMITTED}`, `-${UNRELATED}`].sort(),
+      [`+${OMITTED}`],
+    ])
+    const results = h.agent.session.snapshotEvents().filter(event => event.type === 'tool/result')
+    expect(results).toHaveLength(4)
+    expect(results.every(event => !event.data.message.isError)).toBe(true)
+    expect(JSON.stringify(results[1]!.data.message)).toContain(OMITTED)
+    expect(JSON.stringify(results[2]!.data.message)).toContain('loaded')
+    const records = await h.records()
+    expect(records.items).toHaveLength(1)
+    const record = await h.ctx.jev.getRecord(records.items[0]!.id)
+    expect(record).toMatchObject({ featureId: 'mcp-selection', status: 'succeeded', attempts: 1 })
+    expect(record?.attemptRecords[0]?.request.state).toEqual(h.requests[0]!.state)
+    expect(record?.receipts).toHaveLength(1)
+    expect(record?.receipts[0]).toMatchObject({ id: 'mcp-definition-proposal', status: 'observed' })
+    expect(JSON.parse(record!.receipts[0]!.reason!)).toMatchObject({
+      mode: 'native', stage: 'agent-restriction', selected: [SELECTED], appliesFrom: 'next-model-step', modelReceived: 'unconfirmed',
+    })
+
+    // A new request starts with the previous list, is judged again, and drops the explicit load of the last request.
+    h.gate(5, 2)
+    await h.run('Check tomorrow on the calendar')
+    expect(h.errors).toEqual([])
+    expect(h.requests).toHaveLength(2)
+    expect(names(h.model.requests[5]!.tools)).toEqual([OMITTED, SELECTED, ...HELPERS, 'probe'])
+    expect(h.ctx.tools.getAll(h.agent).map(tool => tool.name).sort()).toEqual([SELECTED, ...HELPERS, 'probe'])
+  })
+
+  it('never withdraws an entry from the step that declared it, even when the selection lands mid-step', async () => {
+    const h = await fixture([call('declared', OMITTED), text('The declared tool ran.')], { enabled: true })
+    h.gate(0)
+    await h.run('Fetch the document')
+    expect(h.errors).toEqual([])
+    expect(h.executions).toEqual([OMITTED])
+    const results = h.agent.session.snapshotEvents().filter(event => event.type === 'tool/result')
+    expect(results.map(event => event.data.message.isError)).toEqual([false])
+    expect(names(h.model.requests[0]!.tools)).toEqual([...MCP_NAMES, 'probe'].sort())
+    expect(names(h.model.requests[1]!.tools)).toEqual([SELECTED, ...HELPERS, 'probe'])
   })
 
   it('requires its independent module entry and stays disabled with default feature settings', async () => {
@@ -213,16 +278,34 @@ describe('native MCP selection through the published AgentLoop (offline)', () =>
     expect(await disabled.ctx.jev.listFeatures()).toMatchObject([{ id: 'mcp-selection', enabled: false }])
     expect(disabled.requests).toHaveLength(0)
     expect((await disabled.records()).items).toEqual([])
-    // Recovery helpers are hidden while the feature is off: the request equals the unmounted Host view.
-    expect(names(disabled.model.requests[0]!.tools)).toEqual([...MCP_NAMES, 'probe'].sort())
+    // Recovery helpers are hidden while the feature is off: every request equals the unmounted Host view.
+    for (const request of disabled.model.requests) expect(names(request.tools)).toEqual([...MCP_NAMES, 'probe'].sort())
     expect(disabled.executions).toEqual([OMITTED])
     expect(disabled.errors).toEqual([])
     expect(disabled.asks).toEqual([])
-    expect(disabled.agent.session.deriveMessages().some(message => message.role === 'user' && message.source.kind === 'jev-mcp-selection')).toBe(false)
+    expect(notices(disabled)).toEqual([])
+  })
+
+  it.each(['http', 'malformed'] as const)('fails open once for %s faults without a model barrier or repeated judgment', async fault => {
+    const h = await fixture([call('original', OMITTED), call('again', 'probe'), text('Original answer after judge failure')], { enabled: true, fault })
+    await h.run('Find and fetch a document')
+    await vi.waitFor(async () => { expect((await h.records()).items.map(item => item.status)).toEqual(['failed']) })
+    expect(h.errors).toEqual([])
+    expect(h.asks).toEqual([])
+    expect(h.requests).toHaveLength(1)
+    expect(h.model.requests).toHaveLength(3)
+    for (const request of h.model.requests) expect(names(request.tools)).toEqual([...MCP_NAMES, 'probe'].sort())
+    expect(h.executions).toEqual([OMITTED, 'probe'])
+    expect(h.headers()).toHaveLength(1)
+    const record = await h.ctx.jev.getRecord((await h.records()).items[0]!.id)
+    expect(record).toMatchObject({ featureId: 'mcp-selection', status: 'failed', attempts: 1 })
+    // The real ledger allows action receipts only for succeeded judgments.
+    expect(record?.receipts).toEqual([])
+    expect(notices(h)).toEqual([])
   })
 
   // Harness 0.2.1-rc.1 removed the combined `both` tool presentation; ptc is the case that keeps the Host's
-  // own tools in front, and the native presentation is covered by the cases above.
+  // own tools in front, and native selection is covered by the cases above.
   it.each(['ptc'] as const)('bypasses selection under the real %s presentation without connecting a service', async mode => {
     const h = await fixture([text('Original presentation preserved')], { enabled: true, mode })
     await h.run('Find and fetch a document')
