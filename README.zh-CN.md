@@ -1,5 +1,7 @@
 # deepseek-harness-jev
 
+> **版本 0.1.2（2026-12-15）：**MCP 工具筛选在 DSH 0.3 上重新可用：新请求的判断在后台进行，从下一次模型步骤起通过 Agent 作用域的工具限制收窄主代理的 MCP 定义，被省略的工具可用 `mcp_catalog` 与 `mcp_load` 补回。技能选择在上下文压缩后不再让宿主的完整技能目录重新出现。上游自 2026-12-13 审查后没有新提交。已在官方 DSH 0.3.0-rc.2 上验证，详见[报告](docs/testing/2026-12-15-jev-selection-0.3/README.md)。
+
 > **DSH 0.3.0-rc.1（版本 0.1.1）：**安装包现声明 `engines.dsh: ^0.3.0-rc.1`，按 DSH 0.3.0-rc.1、Cordis 4.2 与 React 19 构建，不再安装到 0.2.x 宿主。类型检查、构建、490 项测试与官方 0.3.0-rc.1 Host + Web 兼容冒烟均通过；MCP 筛选在 0.3 上仍不可用。详见[适配报告](docs/testing/2026-12-13-harness-0.3.0-rc.1/README.md)。2026-12-13 从上游较新的 20 个提交中选择性合入 13 个，取舍见[评审记录](docs/reviews/2026-12-13-upstream-selective-merge.md)。
 
 > **安全修复已合入 main：**本 fork 保留 DSH 0.2.1-rc.2 基线和原有 MCP 筛选，修复已知依赖漏洞，回移阶段参数脱敏、当前目录与 PTC 审批修复；暂缓新版宿主升级。全量上游审查由标签 `archive/upstream-review-20261106` 保留。详见[安全报告](docs/reviews/2026-11-06-preserve-mcp-security.md)。2026-11-12 从上游较新的 19 个提交中选择性合入 5 个，取舍依据见[评审记录](docs/reviews/2026-11-12-upstream-selective-merge.md)。下方安装地址指向历史上游版本，不是本 fork。
@@ -89,7 +91,7 @@
 
 ## 网页端安装（推荐）
 
-兼容性验证覆盖的 DSH 发布版本为 **0.3.0-rc.1**。安装包声明 `engines.dsh: ^0.3.0-rc.1`，DSH 只按它判定：之后的 0.3.x 版本可直接安装、无需等插件逐个放行；0.2.x 以及 0.4.0 起不在声明范围内（[适配报告](docs/testing/2026-12-13-harness-0.3.0-rc.1/README.md)）。更早的包版本支持 0.1.7-rc.1 至 0.2.2-rc.2，下方各报告保留其原始版本。直接填写 GitHub 仓库地址即可，无需克隆源码、手动打包或登录 npm。
+兼容性验证覆盖的 DSH 发布版本为 **0.3.0-rc.1** 与 **0.3.0-rc.2**。安装包声明 `engines.dsh: ^0.3.0-rc.1`，DSH 只按它判定：之后的 0.3.x 版本可直接安装、无需等插件逐个放行；0.2.x 以及 0.4.0 起不在声明范围内（[适配报告](docs/testing/2026-12-13-harness-0.3.0-rc.1/README.md)）。更早的包版本支持 0.1.7-rc.1 至 0.2.2-rc.2，下方各报告保留其原始版本。直接填写 GitHub 仓库地址即可，无需克隆源码、手动打包或登录 npm。
 
 1. 打开 **侧边栏「插件」→「添加插件」**。
 2. 在 **「包名或地址」** 中粘贴下面的 GitHub 地址，点击 **「安装」**。
@@ -195,7 +197,7 @@ Jev 或 Luna 的响应体在解压后超过 2 MB 时，插件会停止读取，�
 
 ## 行为与限制
 
-- **MCP 筛选需要把工具声明发布在提示 waterfall 里的宿主（至 DSH 0.2.1-rc.5）。** 自 DSH 0.2.2-alpha.2 起工具声明由宿主执行器持有、0.2.3-alpha.2 起由根工具注册表持有，因此在本版本支持的所有宿主上：该功能显示为不可用，不注册恢复工具和钩子，原生工具与审批不受影响；其余功能不受影响。
+- **MCP 筛选从下一次模型步骤起生效。** DSH 0.3 在任何插件钩子能等待之前就固定了每一步的工具列表，因此新请求的判断在后台进行：第一步沿用上一次的列表（新会话为全部 MCP 工具），之后的步骤声明筛选结果。列表只在步骤之间切换，正在执行的步骤不会失去它已声明的工具。被省略的工具可通过 `mcp_catalog` 与 `mcp_load` 补回；PTC 会话与子代理不受影响。详见[包参考](packages/jev/README.md#mcp-tool-selection)。
 - **提醒是建议。** 跑偏和约束提醒不会阻塞、取消工具，也不会强制主模型遵守。即使只有一个引用或没有文字要求，证据选择题也至少保留两个选项；不确定选项不能作为纠正提醒的依据。
 - **完成核查的固定16槽诊断。** 初始错误由脚本种入，开启组的6/6个错误案例经真实Jev判断和DeepSeek补做满足核心要求；2/2个准确对照判为完成，均无补做。见[新诊断结果](docs/testing/2026-10-05-completion-recovery/public-results.zh-CN.md)。这些试次使用此前的已有证据核查语义，不能证明轻量报告核查的真实任务效果，也不能推出自然任务错误率或编码平均收益。历史长编码试次因默认证据预算裁掉原始要求，判断零采用、零自动补做，最终转入人工Retry/Cancel，见[旧报告](docs/testing/2026-10-02-completion-skill/README.md)。
 - **审批只针对一次操作。** 不改变会话沙箱模式，不覆盖宿主固定检查。操作路径和直接脚本证据使用原生当前工作目录，包含相对 shell `workdir` 覆盖；原始工作区仍为沙箱边界。使用 PowerShell 调用运算符执行未指定路径的脚本（例如 `& 'build.ps1'`）时，简单调用保留原生审批，因为 PowerShell 可能通过 `PATH` 找到脚本。有效 approve 可返回 allowed-once，unauthorized 或 unknown 回原人工审批；技术故障保留人工 Retry/Cancel。
@@ -253,6 +255,7 @@ pnpm exec vitest run packages/jev/tests/host.test.ts packages/jev/tests/wire.tes
 | 模块 | DSH 扩展点 | 源码 |
 | --- | --- | --- |
 | 技能与文件选择 | `agent/pre-step`、`tools/execute`、`tools/post-execute` | [selection.ts](packages/jev/src/selection.ts) |
+| MCP 工具筛选 | `agent/pre-step`、`session/event`、`agent/turn-stopping`、Agent 作用域 `tools.restrict()`、`AgentToolRegistry` | [mcp-selection.ts](packages/jev/src/mcp-selection.ts) |
 | 监督与约束提醒 | `session/event`、`agent/pre-step`、`agent/turn-stopping`、`tools/pre-execute` | [supervision.ts](packages/jev/src/supervision.ts)、[instructions.ts](packages/jev/src/instructions.ts) |
 | 消息分流与共享纠正 | 原生 Agent inbox、`agent/pre-step`、`tools/result`、子 Agent 消息 | [interjection.ts](packages/jev/src/interjection.ts)、[shared-findings.ts](packages/jev/src/shared-findings.ts) |
 | 工具输出与测试日志筛选 | `tools/post-execute` | [output-admission.ts](packages/jev/src/output-admission.ts) |

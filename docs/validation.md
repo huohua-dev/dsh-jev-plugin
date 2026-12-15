@@ -10,6 +10,8 @@ Existing live completion-check results use the earlier recorded-evidence semanti
 
 已有完成核查实测使用此前的已有证据核查语义；轻量报告核查尚无真实任务效果证据。
 
+The [2026-12-15 selection report](testing/2026-12-15-jev-selection-0.3/README.md) covers version 0.1.2: the restored MCP tool selection, the skill-catalog fix after compaction, the full test suite and the official 0.3.0-rc.2 Host + Web compatibility smoke, all with local deterministic replies. [2026-12-15 选择功能报告](testing/2026-12-15-jev-selection-0.3/README.md)记录 0.1.2 的 MCP 筛选恢复、压缩后技能目录修复、完整测试与官方 0.3.0-rc.2 兼容冒烟。
+
 The [2026-12-13 DSH 0.3.0-rc.1 upgrade report](testing/2026-12-13-harness-0.3.0-rc.1/README.md) covers the current revision (`engines.dsh: ^0.3.0-rc.1`): the upgrade guides applied, the full test suite and the official 0.3.0-rc.1 Host + Web compatibility smoke, all with local deterministic replies. [2026-12-13 DSH 0.3.0-rc.1 适配报告](testing/2026-12-13-harness-0.3.0-rc.1/README.md)记录当前修订的升级指南、完整测试与官方 0.3.0-rc.1 Host + Web 兼容冒烟。
 
 The [2026-10-09–10 Harness compatibility report](testing/2026-10-09-harness-compatibility/README.md) covers the DSH 0.2.1-alpha.2 revision: the old package's actual installation rejection, the adapted package's official installation and Web client, new real DeepSeek Flash / Jev tasks, and scoped lifecycle tests. The older reports below retain their original runtime versions and experiment conditions.
