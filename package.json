@@ -1,6 +1,6 @@
 {
   "name": "@dsh-jev/plugin",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "deepseek-harness-jev: native DeepSeek Harness (DSH) plugin integrating TypeSafe Jev / System One for selection, supervision, corrections, tool-output filtering, and approvals",
   "type": "module",
   "main": "./runtime/index.js",

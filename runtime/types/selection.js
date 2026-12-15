@@ -72,6 +72,18 @@ function taskContext(agent, pending = []) {
     }).filter(item => item.text.length > 0).sort((a, b) => a.position - b.position)
         .map(({ role, text }) => ({ role, text }));
 }
+/**
+ * Compaction folds direct user messages into a checkpoint summary. When no direct user or visible assistant
+ * text remains, the head of the latest checkpoint (where summaries state the request) stands in for them.
+ */
+function skillTaskContext(agent, pending = []) {
+    const context = taskContext(agent, pending);
+    if (context.length > 0)
+        return context;
+    const checkpoint = agent.session.deriveMessages().findLast(message => message.role === 'user' && message.source.kind === 'compact-checkpoint');
+    const text = checkpoint === undefined ? '' : textOf(checkpoint).slice(0, 2_000);
+    return text ? [{ role: 'compaction-summary', text }] : [];
+}
 function fingerprint(cwd, skills) {
     const entries = skills.map(({ name, description }) => ({ name, description }));
     return createHash('sha256').update(JSON.stringify(cwd === undefined ? entries : { cwd, entries })).digest('hex');
@@ -204,6 +216,7 @@ export function apply(ctx, config) {
         },
     }));
     const checkedDirectories = new WeakMap();
+    const adoptedSelections = new WeakMap();
     ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
         const decision = await next();
         if (decision.kind === 'reject' || !liveRoot(ctx, agent))
@@ -211,6 +224,7 @@ export function apply(ctx, config) {
         const original = hostCatalog(decision);
         if (!(await ctx.jev.listFeatures()).some(feature => feature.id === 'skill-selection' && feature.enabled)) {
             checkedDirectories.delete(agent);
+            adoptedSelections.delete(agent);
             return decision;
         }
         if (ctx.tools.get('skill', agent) === undefined)
@@ -238,14 +252,25 @@ export function apply(ctx, config) {
                 checkedDirectories.set(agent, { fingerprint: fullFingerprint, replaceGeneration });
             return replaceCatalog(decision, original);
         }
-        const context = taskContext(agent, messages);
+        const adopted = adoptedSelections.get(agent);
+        if (!hasNewUser && adopted?.fingerprint === fullFingerprint) {
+            // A surface replacement such as compaction removed the published selection (and usually the direct user
+            // messages). The task and catalog are unchanged, so restore the adopted selection instead of the Host's
+            // complete catalog, without another judgment.
+            checkedDirectories.set(agent, { fingerprint: fullFingerprint, replaceGeneration });
+            const existing = visibleSkillDescriptions(agent);
+            const restored = adopted.chosen.filter(({ item }) => existing.get(item.name) !== item.description);
+            return replaceCatalog(decision, original, restored.length === 0 ? undefined
+                : selectedCatalog(restored, fullFingerprint, adopted.total, adopted.chosen.length, adopted.minProbability));
+        }
+        const context = skillTaskContext(agent, messages);
         if (context.length === 0)
             return decision;
         let current = skills;
         let currentFingerprint = fullFingerprint;
         let currentLimit = positive(config.skillLimit.get(), 'skillLimit');
         let currentMinProbability = ratio(config.skillMinProbability.get(), 'skillMinProbability');
-        const makeRequest = () => ({ state: { context: taskContext(agent, messages) },
+        const makeRequest = () => ({ state: { context: skillTaskContext(agent, messages) },
             questions: current.map((skill, index) => question(index, 'Would this skill help the task? Skill: ' + skill.name + '. Description: ' + skill.description)) });
         const initial = makeRequest();
         let first = true;
@@ -281,6 +306,10 @@ export function apply(ctx, config) {
         const additions = chosen.filter(({ item }) => existing.get(item.name) !== item.description);
         checkedDirectories.set(agent, {
             fingerprint: currentFingerprint, replaceGeneration: agent.session.surface.replaceGeneration,
+        });
+        adoptedSelections.set(agent, {
+            fingerprint: currentFingerprint, total: current.length, minProbability: currentMinProbability,
+            chosen: chosen.map(({ item, ...score }) => ({ ...score, item: { name: item.name, description: item.description } })),
         });
         await ctx.jev.writeReceipt(outcome.operationId, chosen.length === 0
             ? { id: 'skill-catalog-none-relevant', status: 'observed', at: new Date().toISOString(),

@@ -49,8 +49,8 @@ declare const relationSchema: z.ZodObject<{
         unresolved: "unresolved";
     }>;
     kind: z.ZodOptional<z.ZodEnum<{
-        conflict: "conflict";
         unknown: "unknown";
+        conflict: "conflict";
         replacement: "replacement";
         support: "support";
         unrelated: "unrelated";
@@ -126,7 +126,7 @@ export declare function sharedFindingsSpec(profileDir: string): {
                 reason?: string | undefined;
             }[];
             at: string;
-            kind?: "conflict" | "unknown" | "replacement" | "support" | "unrelated" | undefined;
+            kind?: "unknown" | "conflict" | "replacement" | "support" | "unrelated" | undefined;
             basis?: string | undefined;
             operationId?: string | undefined;
         }>;
